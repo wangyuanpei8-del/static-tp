@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=83';
+} from './common.js?v=84';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 84, date: '12月8日', items: ['看了对方发的小图或表情、点了回应，不会再把整张图重新上传一遍，国内那边更省流量、更快', '对方的视频还在上传时，不会反复重新下载已经收到的部分', '压缩视频时预览先停住，手机只处理一份视频，更省电更快', '电脑上可以直接粘贴视频发送', 'GitHub 限流期间，心跳和已读也一起暂停，恢复后再补'] },
   { v: 83, date: '12月5日', items: ['发视频的预览里也有“镜像”按钮，可以左右翻转后再发'] },
   { v: 82, date: '12月5日', items: ['电脑上全屏播放视频时显示完整画面（不再被裁掉），点画面用播放器自己的按钮控制'] },
   { v: 81, date: '12月5日', items: ['视频压缩时画面卡住，不会再把没录完整的视频发出去，会提示重新发送', '压缩中点“取消”会立刻停下，不再在后台继续压', '选很长的视频也能马上看到预览，不会先把整段读进内存', '全屏看视频时，背后的新消息不算已读；退出全屏后才算', 'GitHub 限流等待期间，切回窗口不会提前发请求', '按视频稍久一点松手也能播放（之前有一小段时间按了没反应）', '换图解锁提示改为“回张图或视频解锁”'] },
@@ -724,6 +725,7 @@ async function start(role, issue, token, encodedKey) {
   async function beat(opened) {
     if (opened) { myOpens.push(now()); updateHeader(); }
     if (!myOpensLoaded) return; // first sync not done yet; it beats right after
+    if (rateUntil > Date.now()) return; // GitHub asked us to wait
     if (beating) { beatAgain = true; return; }
     beating = true;
     try {
@@ -738,7 +740,7 @@ async function start(role, issue, token, encodedKey) {
       // Same person on two devices (computer + phone) shares one record: leaving one must not
       // mark them away while the other, beating within the last minute, is still open.
       const shared = myPresence && comments.get(myPresence);
-      if (!on && shared?.presence?.o === 1 && shared.presence.d && shared.presence.d !== deviceId && Date.now() - shared.updated < 65_000) return;
+      if (!on && shared?.presence?.o === 1 && shared.presence.d && shared.presence.d !== deviceId && now() - shared.updated < 65_000) return;
       // o: looking at the chat right now (plain, so the notify workflow can skip pushing to someone who is).
       const body = PRESENCE + JSON.stringify({ f: role, o: looking ? 1 : 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on, opens: myOpens, mood: myMood });
       let data = null;
@@ -1110,7 +1112,8 @@ async function start(role, issue, token, encodedKey) {
   // An image comes in pieces; a piece the list API showed late can slip past `since`.
   // While one is missing, re-read only the comments from that image on, every 15 seconds.
   async function fetchMissing() {
-    const missing = [...messages.values()].filter(m => !m.complete && !m.stale);
+    // Still arriving (a piece came in the last 15 s, e.g. a clip uploading from a slow link): no re-read yet.
+    const missing = [...messages.values()].filter(m => !m.complete && !m.stale && now() - (m.lastPieceAt || m.sentAt) > 15000);
     if (!missing.length || now() - lastHeal < 15000) return false;
     lastHeal = now();
     const since = new Date(Math.min(...missing.map(m => m.sentAt)) - 10000).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -1251,6 +1254,7 @@ async function start(role, issue, token, encodedKey) {
         expiresAt: expires,
         complete,
         stale: !complete && now() - head.created > 10 * MINUTE,
+        lastPieceAt: Math.max(...parts.map(part => part.created)),
       });
       if (complete && !message.payload && !message.broken) {
         const cipher = parts.map(p => p.cipher).join('');
@@ -1323,6 +1327,7 @@ async function start(role, issue, token, encodedKey) {
 
   function markRead() {
     if (!focused() || !veil.hidden || fullScreenPicture() || moodDue()) return; // a full-screen picture or the mood gate covers the chat
+    if (rateUntil > Date.now()) return; // GitHub asked us to wait: marked once it's over
     for (const message of messages.values()) {
       if (message.from !== other || !message.complete || message.marking || message.readAt) continue;
       if (!onScreen(message)) continue;
@@ -1427,9 +1432,13 @@ async function start(role, issue, token, encodedKey) {
         const cipher = await encryptBytes(key, 'pc1|' + role, packPayload(header, data));
         p.chunks = [];
         // A big (or 换图) message starts with a tiny first piece carrying the encrypted thumbnail: it arrives first.
+        // Every picture, sticker and clip starts with a tiny first piece: the read receipt and reactions
+        // rewrite only that piece, so the other side never uploads the whole picture again (slow from China).
         let at = 0;
         if (p.payload.img?.thumb && (p.payload.swap || cipher.length > CHUNK_CHARS)) {
           p.thumb = await encryptJson(key, 'pc1t', { d: p.payload.img.thumb, w: p.payload.img.w, h: p.payload.img.h });
+        }
+        if (p.payload.img && cipher.length > 2000) {
           p.chunks.push(cipher.slice(0, 1000));
           at = 1000;
         }
@@ -1451,7 +1460,7 @@ async function start(role, issue, token, encodedKey) {
           p.posted[index] = data;
         };
         // Big picture pieces share a few upload slots across all messages; text and the tiny thumbnail piece skip the line.
-        await (p.payload.img && !(index === 0 && p.thumb) ? inImageSlot(post) : post());
+        await (p.payload.img && index > 0 ? inImageSlot(post) : post()); // the tiny first piece never waits
       };
       const upload = async () => { for (let index; !p.discarded && (index = todo.shift()) !== undefined;) await upload1(index); };
       if (p.thumb && todo[0] === 0) await upload1(todo.shift()); // thumbnail piece first, alone
@@ -1585,6 +1594,12 @@ async function start(role, issue, token, encodedKey) {
 
   // A picked photo is shown first, with a mirror switch: front-camera selfies come out flipped
   // compared with what you saw while taking them, so those start mirrored.
+  // Closes the send preview the way its own 取消 does (a video stops compressing and frees the picked file).
+  function closePreview() {
+    const sheet = $('#preview');
+    if (sheet?.dispose) sheet.dispose(); else sheet?.remove();
+  }
+
   async function sendImage(file, preview = true) {
     if (file?.type.startsWith('video/')) return sendVideo(file);
     if (!file || !file.type.startsWith('image/')) return;
@@ -1593,7 +1608,7 @@ async function start(role, issue, token, encodedKey) {
     if (!preview) return queueImage(file, mirror);
     // The sheet opens at once; the picture shown is the small, already-compressed copy:
     // a full-size camera photo (tens of megapixels) is too heavy for the phone to draw smoothly.
-    $('#preview')?.remove();
+    closePreview();
     const sheet = document.createElement('div');
     sheet.id = 'preview';
     sheet.dataset.busy = 'true';
@@ -1622,6 +1637,7 @@ async function start(role, issue, token, encodedKey) {
       trade.setAttribute('aria-pressed', String(swap));
     };
     const close = () => { closed = true; sheet.remove(); if (url) URL.revokeObjectURL(url); updateVeil(); markRead(); };
+    sheet.dispose = close;
     // Shrinking starts right away; the preview shows the small copy, never the full-size photo.
     const small = compress(file);
     const send = button('发送', 'send', async () => {
@@ -1751,7 +1767,7 @@ async function start(role, issue, token, encodedKey) {
     showError('');
     if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) { showError('这台设备的浏览器还不能发视频'); return; }
     if (file.size > 500 * 1024 * 1024) { showError('这段视频太大了，剪短一点再发'); return; }
-    $('#preview')?.remove();
+    closePreview();
     const sheet = document.createElement('div');
     sheet.id = 'preview';
     sheet.className = 'video';
@@ -1793,6 +1809,7 @@ async function start(role, issue, token, encodedKey) {
       // Started inside the tap, so the phone lets the clip play with its sound while it's recorded.
       // The sheet stays (a few seconds, the length of the clip) and says what it's doing.
       work = transcodeVideo(file, mirror);
+      video.pause(); // the phone decodes only the copy being recorded
       flip.disabled = true;
       sheet.dataset.working = 'true';
       send.disabled = true;
@@ -2977,7 +2994,7 @@ async function start(role, issue, token, encodedKey) {
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || locked) return;
     const covered = menu || $('#viewer') || $('#preview');
-    if (covered) { closeMenu(); $('#viewer')?.remove(); const sheet = $('#preview'); sheet?.dispose ? sheet.dispose() : sheet?.remove(); updateVeil(); markRead(); }
+    if (covered) { closeMenu(); $('#viewer')?.remove(); closePreview(); updateVeil(); markRead(); }
     else if (!$('#reply-bar').hidden) takeReply(); // Esc also drops a reply that's being written
   });
   // On a computer: just start typing. A key pressed anywhere outside a text field goes into the message box.
@@ -3611,9 +3628,11 @@ async function start(role, issue, token, encodedKey) {
     }
   });
   draft.addEventListener('paste', event => {
-    const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
+    const files = [...(event.clipboardData?.files || [])].filter(file => /^(image|video)\//.test(file.type));
     if (files.length) {
       event.preventDefault();
+      const clip = files.find(file => file.type.startsWith('video/'));
+      if (clip) return sendImage(clip);
       files.slice(0, 9).forEach(file => sendImage(file, files.length === 1));
     }
   });
