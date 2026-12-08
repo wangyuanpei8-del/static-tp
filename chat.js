@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=84';
+} from './common.js?v=85';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 85, date: '12月8日', items: ['心情表情从 18 个扩充到 48 个：按心情、在做什么（吃饭、上班、学习、运动、追剧…）、在哪儿和天气分好排，往下滑能看到更多'] },
   { v: 84, date: '12月8日', items: ['看了对方发的小图或表情、点了回应，不会再把整张图重新上传一遍，国内那边更省流量、更快', '对方的视频还在上传时，不会反复重新下载已经收到的部分', '压缩视频时预览先停住，手机只处理一份视频，更省电更快', '电脑上可以直接粘贴视频发送', 'GitHub 限流期间，心跳和已读也一起暂停，恢复后再补'] },
   { v: 83, date: '12月5日', items: ['发视频的预览里也有“镜像”按钮，可以左右翻转后再发'] },
   { v: 82, date: '12月5日', items: ['电脑上全屏播放视频时显示完整画面（不再被裁掉），点画面用播放器自己的按钮控制'] },
@@ -566,7 +567,17 @@ async function start(role, issue, token, encodedKey) {
     checkMoodGate();
   }
 
-  const MOODS = ['😊', '🥰', '😴', '🍜', '💼', '📚', '🏃', '🎮', '🎧', '🛀', '✈️', '🤒', '😭', '😡', '🤔', '🫠', '🥳', '💤'];
+  // Everyday moods, a row per kind: feelings, then what I'm doing, then where / the weather.
+  const MOODS = [
+    '😊', '🥰', '😆', '😌', '🥺', '😭',
+    '😡', '😤', '🤔', '🫠', '😴', '🥱',
+    '🤒', '😷', '🤯', '😎', '🥳', '🤗',
+    '🍜', '🍱', '☕', '🧋', '🍺', '🍰',
+    '💼', '📚', '💻', '🏃', '🏋️', '🚶',
+    '🎮', '🎧', '📺', '🎬', '🛍️', '🧹',
+    '🛀', '🛏️', '🚃', '✈️', '🚗', '🏠',
+    '💤', '🌧️', '☀️', '❄️', '💕', '🙏',
+  ];
   function openMood() {
     closeMenu();
     const current = moodText(myMood) ? myMood : null;
