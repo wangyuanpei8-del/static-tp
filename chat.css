@@ -498,3 +498,9 @@ body.moods-open #jump { display: none; }
 #moods .stats small { font-size: .68rem; color: var(--muted); }
 #moods .stats .clock.soon .mine { color: var(--danger); }
 #moods .stats .clock .theirs { font-weight: 500; color: var(--muted); padding-left: 1.2em; }
+
+/* ---------- v91 ---------- */
+#messages > li.new-line { align-self: stretch; display: flex; align-items: center; gap: .6rem; color: var(--accent); font-size: .72rem; font-weight: 600; margin: .35rem 0; }
+#messages > li.new-line::before, #messages > li.new-line::after { content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.meta .progress { font-variant-numeric: tabular-nums; }
+#moods .stats .streak.golden b { color: #d9a441; }

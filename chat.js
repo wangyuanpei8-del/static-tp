@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=90';
+} from './common.js?v=91';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -93,6 +93,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 91, date: '12月9日', items: ['离开期间收到的消息上面会出现一条“以下是新消息”', '发送图片和视频时显示真实进度（百分比）', '撤回自己的文字后，原文会回到输入框，改一下就能重发', '往上翻时来新消息，按钮会写“3 条新消息 ↓”', '没发出去的草稿关掉 App 也会保留（只存在这台手机上）', '连续聊天天数变成月相：🌑 新月 → 🌒 → 🌓 上弦 → 🌔 → 🌕 满月（30 天），100 天是金色满月'] },
   { v: 90, date: '12月9日', items: ['修好：打开 App 时顶部（头像、心情、在线状态）偶尔被推出屏幕、要重新打开才回来。现在每次回到 App、收起键盘时都会重新对准屏幕'] },
   { v: 89, date: '12月9日', items: ['修好：刚打开聊天时马上点回应，偶尔会把“已读”冲掉（对方看到未读，消息也晚删）', '手机存储不够时先保住文字消息，并提醒图片和视频要等发完再离开', '“今天的心情”关闭时也会滑回去，不再突然消失；有新消息时右上角显示 💬 数字，点一下回到聊天', '表情收藏只属于自己这个聊天和身份：这台手机打开别的链接时不会混进去', '在心情页和聊天之间来回滑时，在线状态只更新一次'] },
   { v: 88, date: '12月9日', items: ['“连续聊天天数”和“心情倒计时”从顶部挪到了“今天的心情”页里（往右滑），顶部更清爽', '“今天的心情”页底部加了“更新心情”按钮'] },
@@ -399,6 +400,15 @@ async function start(role, issue, token, encodedKey) {
   const atBottom = () => panel.scrollHeight - panel.scrollTop - panel.clientHeight < 120;
   const nameOf = who => names[who] || (who === role ? '我' : '对方');
   const jump = $('#jump');
+  // "以下是新消息": above the first message that came in while I was away (from when this phone last left the chat).
+  // Read here after coming back still counts as new; read on my other device before that doesn't.
+  const leftKey = 'notes-left:' + repo + ':' + issue + ':' + role;
+  let newAfter = Number(localStorage.getItem(leftKey)) || 0;
+  let returnedAt = Date.now();
+  const newLine = document.createElement('li');
+  newLine.className = 'new-line';
+  newLine.textContent = '以下是新消息';
+  const noteLeft = () => { try { localStorage.setItem(leftKey, String(Math.round(now()))); } catch {} };
   let pinned = true; // user is at (or near) the bottom
   const scrollToBottom = () => { panel.scrollTop = panel.scrollHeight; pinned = true; jump.hidden = true; };
   let readTimer = 0;
@@ -503,10 +513,17 @@ async function start(role, issue, token, encodedKey) {
     }).catch(() => {}).finally(() => { streakBusy = false; });
   }
   // Days in a row, for the moods page: the count and a short line under it.
+  // The streak as the moon: new moon at the start, full at 30 days, a golden full moon from 100.
+  const MOONS = [[100, '🌕', '满月 ✦'], [30, '🌕', '满月'], [14, '🌔', '盈凸月'], [7, '🌓', '上弦月'], [3, '🌒', '娥眉月'], [0, '🌑', '新月']];
+  const moonOf = days => MOONS.find(([from]) => days >= from);
   function streakLines() {
     const days = streakDays();
-    if (!days) return ['还没有连续聊天', '今天两个人都发一句，就开始算'];
-    return [`已经连续聊天 ${days} 天`, streak.end === dayKey(now()) ? `从 ${Number(streak.start.slice(5, 7))}月${Number(streak.start.slice(8))}日 开始，今天也算上了` : '今天两个人都发一句，就能接上'];
+    const [, moon, phase] = moonOf(days);
+    if (!days) return [moon, '还没有连续聊天', '今天两个人都发一句，就开始算', false];
+    const next = [...MOONS].reverse().find(([from]) => from > days);
+    const today = streak.end === dayKey(now()) ? `从 ${Number(streak.start.slice(5, 7))}月${Number(streak.start.slice(8))}日 开始，今天也算上了` : '今天两个人都发一句，就能接上';
+    const ahead = next ? ` · 再 ${next[0] - days} 天变成 ${next[1]}` : '';
+    return [moon, `连续 ${days} 天 · ${phase}`, today + ahead, days >= 100];
   }
 
   // ---------- presence (last online, opens today) ----------
@@ -687,15 +704,16 @@ async function start(role, issue, token, encodedKey) {
     const all = [...theirs, ...mine].sort((x, y) => x.at - y.at);
     const [, month, day] = dayKey(now()).split('-');
     const date = `${Number(month)}月${Number(day)}日`; // Tokyo's day, the one the list is cut at
-    const [days, since] = streakLines();
+    const [moon, days, since, golden] = streakLines();
     const left = who => { const ms = moodLeft(who === role ? myMood : otherPresence?.mood); return ms > 0 ? leftText(ms) : '该更新了'; };
     const clock = [`⏳ 我 ${left(role)}`, `${nameOf(other)} ${left(other)}`];
     const soon = moodLeft(myMood) < 15 * MINUTE;
-    const sign = JSON.stringify([date, names, avatars, all, days, since, clock, soon]);
+    const sign = JSON.stringify([date, names, avatars, all, moon, days, since, clock, soon]);
     if (sign === moodsShown) return; // nothing new: leave the page alone
     moodsShown = sign;
     moodsPage.querySelector('.date').textContent = date;
-    moodsPage.querySelector('.streak b').textContent = '〰 ' + days;
+    moodsPage.querySelector('.streak b').textContent = moon + ' ' + days;
+    moodsPage.querySelector('.streak').classList.toggle('golden', golden);
     moodsPage.querySelector('.streak small').textContent = since;
     moodsPage.querySelector('.clock .mine').textContent = clock[0];
     moodsPage.querySelector('.clock .theirs').textContent = clock[1];
@@ -1582,6 +1600,14 @@ async function start(role, issue, token, encodedKey) {
   async function recall(message) {
     messages.delete(message.key);
     render();
+    // My own words come back into the box, to fix and send again (never over something being typed).
+    const words = message.from === role && message.payload && !message.payload.img ? message.payload.text : '';
+    if (words && !draft.value.trim()) {
+      draft.value = words;
+      resize();
+      saveDraft();
+      if (!form.inert && !matchMedia('(pointer: coarse)').matches) draft.focus({ preventScroll: true });
+    }
     try {
       await Promise.all(message.ids.map(deleteComment));
     } catch {
@@ -1609,10 +1635,12 @@ async function start(role, issue, token, encodedKey) {
       state: 'sending',
       tries: 0,
       posted: [],
+      sending: [],
       pending: true,
     };
     pending.set(p.key, p);
     lastActivity = now();
+    newAfter = 0; // I answered: the "new" line has done its job
     p.slowTimer = setTimeout(() => { p.slow = true; render(); }, 2000);
     pinned = true; // sending follows the conversation down: one scroll, done by render
     render();
@@ -1620,6 +1648,7 @@ async function start(role, issue, token, encodedKey) {
   }
 
   async function deliver(p) {
+    p.sending = []; // bytes out per piece, this attempt
     if (p.state !== 'sending') { p.state = 'sending'; render(); } // a retry: show it's going again
     try {
       if (!p.chunks) {
@@ -1659,9 +1688,12 @@ async function start(role, issue, token, encodedKey) {
         if (index === 0 && p.thumb) meta.t = p.thumb;
         const post = async () => {
           const startedAt = Date.now();
-          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000);
+          // Big pieces report how much is out, so the bubble shows real progress.
+          const watch = total > 1 && index > 0 ? sent => { (p.sending ||= [])[index] = sent; showShare(p); } : null;
+          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000, false, watch);
           learnClock(data.created_at, startedAt);
           p.posted[index] = data;
+          showShare(p);
         };
         // Big picture pieces share a few upload slots across all messages; text and the tiny thumbnail piece skip the line.
         await (p.payload.img && index > 0 ? inImageSlot(post) : post()); // the tiny first piece never waits
@@ -1788,6 +1820,15 @@ async function start(role, issue, token, encodedKey) {
   let composing = false;
   draft.addEventListener('compositionstart', () => { composing = true; });
   draft.addEventListener('compositionend', () => { composing = false; });
+  // The half-typed message stays on this phone (cleared on sign-out like everything else).
+  const draftKey = 'notes-draft:' + repo + ':' + issue + ':' + role;
+  let draftTimer = 0;
+  function saveDraft() {
+    clearTimeout(draftTimer);
+    if (leaving) return;
+    try { draft.value.trim() ? localStorage.setItem(draftKey, draft.value) : localStorage.removeItem(draftKey); } catch {}
+  }
+
   function sendText() {
     const refocus = composing && document.activeElement === draft;
     if (refocus) { draft.blur(); composing = false; }
@@ -1799,6 +1840,7 @@ async function start(role, issue, token, encodedKey) {
     draft.value = '';
     draft.setSelectionRange?.(0, 0); // caret back at the start of the empty box
     resize();
+    saveDraft();
     if (refocus) draft.focus({ preventScroll: true }); // still inside the tap: the keyboard stays
     queue({ text, reply });
   }
@@ -2692,9 +2734,29 @@ async function start(role, issue, token, encodedKey) {
   }
   const bubbleSignature = m => JSON.stringify([m.payload?.reply ? quoteText(m.payload.reply) : '', m.complete, m.stale, m.broken, Boolean(m.payload), Boolean(m.thumb), m.reactions, names, m.swapState || '']);
   const metaSignature = m => JSON.stringify([
-    m.pending ? m.state + m.tries + (m.slow ? 's' : '') : 'ok', m.readAt ? 1 : 0,
+    m.pending ? m.state + m.tries + (m.slow ? 's' : '') + sentShare(m) : 'ok', m.readAt ? 1 : 0,
     m.expiresAt && remaining(m.expiresAt), m.expiresAt && Math.round((m.expiresAt - now()) / (5 * MINUTE)),
   ]);
+
+  // How much of a picture or clip is up, as a percentage ('' for a single piece): finished pieces, plus the
+  // bytes already sent of those still going up.
+  function sentShare(m) {
+    const total = m.chunks?.length || 0;
+    if (total < 2) return '';
+    let done = 0, all = 0;
+    m.chunks.forEach((piece, index) => { all += piece.length; done += m.posted[index] ? piece.length : Math.min(piece.length, m.sending?.[index] || 0); });
+    const share = Math.min(99, Math.floor(done / all * 100));
+    return share ? share + '%' : ''; // only once a real part is up (the tiny first piece is ~1%)
+  }
+  // Redraw only that bubble's line, at most once a frame.
+  function showShare(p) {
+    if (p.shareFrame) return;
+    p.shareFrame = requestAnimationFrame(() => {
+      p.shareFrame = 0;
+      const view = views.get(p.key);
+      if (view && pending.has(p.key)) updateView(view, p);
+    });
+  }
 
   function ensureView(m) {
     let view = views.get(m.key);
@@ -2903,12 +2965,14 @@ async function start(role, issue, token, encodedKey) {
         drop.addEventListener('click', () => discard(m));
         meta.append(retry, drop);
       } else {
-        if (m.slow || m.tries) {
+        const share = sentShare(m);
+        if (m.slow || m.tries || share) {
           const spinner = document.createElement('span');
           spinner.className = 'spinner';
           spinner.title = m.tries ? `发送中（第 ${m.tries + 1} 次）` : '发送中';
           meta.append(spinner);
         }
+        if (share) add(share, 'progress');
       }
     } else {
       if (mine) add(m.readAt ? '已读' : '未读', m.readAt ? 'read' : '');
@@ -2972,6 +3036,8 @@ async function start(role, issue, token, encodedKey) {
       const answered = m.payload?.swap && lastImage[m.from === 'a' ? 'b' : 'a'] >= m.sentAt; // same second counts: times are whole seconds
       m.swapState = !m.payload?.swap ? '' : answered ? 'done' : m.from === role ? 'waiting' : 'locked';
     }
+    const firstNew = newAfter ? all.findIndex(m => m.from === other && !m.pending && m.sentAt > newAfter && (!m.readAt || m.readAt >= returnedAt - 5000)) : -1;
+    const newKey = firstNew > 0 ? all[firstNew].key : ''; // not above the very first message: nothing to tell apart
     // Mood changes, each as a quiet line at the time it was set.
     const moodLines = [moodNote(role), moodNote(other)].filter(Boolean).sort((x, y) => x.at - y.at);
     let nextMood = 0;
@@ -2993,6 +3059,7 @@ async function start(role, issue, token, encodedKey) {
       view.li.classList.toggle('grouped', joined(m, all[index + 1]));
       view.li.classList.toggle('follow', joined(all[index - 1], m));
       updateView(view, m);
+      if (m.key === newKey) nodes.push(newLine);
       nodes.push(view.li);
     });
     placeMoods(Infinity);
@@ -3011,6 +3078,10 @@ async function start(role, issue, token, encodedKey) {
     // Only when something was added or grew: nothing new must never move the list under the reader's finger.
     if (stick && panel.scrollHeight !== heightBefore) scrollToBottom();
     else if (!stick && list.children.length > before && all.length && all[all.length - 1].from === other) jump.hidden = false;
+    if (!jump.hidden) {
+      const label = unread ? `${unread} 条新消息 ↓` : '新消息 ↓';
+      if (jump.textContent !== label) jump.textContent = label;
+    }
     if (list.classList.contains('no-anim')) requestAnimationFrame(() => list.classList.remove('no-anim'));
   }
 
@@ -3881,11 +3952,12 @@ async function start(role, issue, token, encodedKey) {
     }
   });
   draft.addEventListener('input', resize);
+  draft.addEventListener('input', () => { clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   busy = () => [...pending.values()].some(p => p.state === 'sending');
-  try { // a message being typed when the page switched to a new version
-    const kept = sessionStorage.getItem(DRAFT_KEY);
+  try { // a message being typed when the page switched to a new version, or when Tide was closed
+    const kept = sessionStorage.getItem(DRAFT_KEY) || localStorage.getItem(draftKey);
     sessionStorage.removeItem(DRAFT_KEY);
-    if (kept) { draft.value = kept; resize(); }
+    if (kept && !draft.value) { draft.value = kept; resize(); }
   } catch {}
 
   // ---------- attention ----------
@@ -3912,14 +3984,17 @@ async function start(role, issue, token, encodedKey) {
     if (document.visibilityState === 'visible') {
       beat(hiddenSince && Date.now() - hiddenSince >= NEW_OPEN_AFTER);
       refreshPush();
+      if (hiddenSince) { newAfter = Number(localStorage.getItem(leftKey)) || newAfter; returnedAt = Date.now(); render(); }
       hiddenSince = 0;
     } else {
       hiddenSince = Date.now();
       leaveNow(); // tell the other side we left (goes out even if the phone freezes the page next)
+      noteLeft();
+      saveDraft();
     }
   });
   setInterval(() => { if (document.visibilityState === 'visible') beat(false); }, BEAT);
-  window.addEventListener('pagehide', leaveNow); // closed or swiped away
+  window.addEventListener('pagehide', () => { leaveNow(); noteLeft(); saveDraft(); }); // closed or swiped away
   window.addEventListener('online', () => { failures = 0; poll(); }); // network back: catch up at once
   document.addEventListener('pointerdown', look, true);
   document.addEventListener('keydown', look, true);
