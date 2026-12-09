@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=87';
+} from './common.js?v=88';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 88, date: '12月9日', items: ['“连续聊天天数”和“心情倒计时”从顶部挪到了“今天的心情”页里（往右滑），顶部更清爽', '“今天的心情”页底部加了“更新心情”按钮'] },
   { v: 87, date: '12月9日', items: ['在聊天里往右滑，打开“今天的心情”：两个人今天每次换的心情按时间排好，每天 0 点（东京时间）自动清空。往左滑回到聊天，电脑在 ⋯ 里打开', '点对方的某条心情就能回复它', '去掉了往左拖消息回复的手势，长按消息在菜单里点“回复”就行'] },
   { v: 86, date: '12月9日', items: ['修好：对方已经切走或锁屏，这边还显示“在线”和波浪好一阵子。现在离开时会立刻告诉对方', '对方开着聊天但还没更新心情（看不到消息）时，显示“在线 · 待更新心情”，没有波浪；波浪只在对方真的在看聊天时出现'] },
   { v: 85, date: '12月8日', items: ['心情表情从 18 个扩充到 48 个：按心情、在做什么（吃饭、上班、学习、运动、追剧…）、在哪儿和天气分好排，往下滑能看到更多'] },
@@ -449,18 +450,7 @@ async function start(role, issue, token, encodedKey) {
       self.append(hint);
     }
     self.hidden = false;
-    const days = streakDays();
-    const tag = $('#streak');
-    tag.hidden = !days;
-    tag.textContent = `${days}天`;
-    tag.setAttribute('aria-label', `已经连续聊天 ${days} 天`);
-    // How long until I have to set my mood again: its own small tag, nothing else moves.
-    const left = moodLeft(myMood);
-    const clock = $('#mood-left');
-    clock.hidden = left <= 0;
-    clock.textContent = left > 0 ? leftText(left) : '';
-    clock.classList.toggle('soon', left > 0 && left < 15 * MINUTE);
-    clock.setAttribute('aria-label', `离下次必须更新心情还有 ${clock.textContent}`);
+    // The streak and the mood clocks live on the moods page (swipe right), not up here.
     checkMoodGate();
     paintMoods();
   }
@@ -496,21 +486,12 @@ async function start(role, issue, token, encodedKey) {
       return { streak: s };
     }).catch(() => {}).finally(() => { streakBusy = false; });
   }
-  $('#streak').addEventListener('click', () => {
+  // Days in a row, for the moods page: the count and a short line under it.
+  function streakLines() {
     const days = streakDays();
-    if (!days) return;
-    closeMenu();
-    menu = document.createElement('div');
-    menu.className = 'popover settings';
-    const line = document.createElement('p');
-    line.className = 'mood-full';
-    line.textContent = `已经连续聊天 ${days} 天`;
-    const note = document.createElement('p');
-    note.className = 'note';
-    note.textContent = streak.end === dayKey(now()) ? `从 ${Number(streak.start.slice(5, 7))}月${Number(streak.start.slice(8))}日 开始，今天也算上了` : '今天两个人都发一句，就能接上';
-    menu.append(line, note);
-    placeMenu(menu, $('#streak'), false);
-  });
+    if (!days) return ['还没有连续聊天', '今天两个人都发一句，就开始算'];
+    return [`已经连续聊天 ${days} 天`, streak.end === dayKey(now()) ? `从 ${Number(streak.start.slice(5, 7))}月${Number(streak.start.slice(8))}日 开始，今天也算上了` : '今天两个人都发一句，就能接上'];
+  }
 
   // ---------- presence (last online, opens today) ----------
 
@@ -547,24 +528,6 @@ async function start(role, issue, token, encodedKey) {
   const moodGate = $('#mood-gate');
   const moodLeft = mood => moodText(mood) && Number.isFinite(mood.at) ? mood.at + MOOD_EVERY - now() : 0;
   const leftText = ms => ms >= HOUR ? `${Math.floor(ms / HOUR)}:${String(Math.floor(ms % HOUR / MINUTE)).padStart(2, '0')}` : `${Math.max(1, Math.ceil(ms / MINUTE))}分`;
-  // Tap the clock: both people's time left.
-  $('#mood-left').addEventListener('click', () => {
-    closeMenu();
-    menu = document.createElement('div');
-    menu.className = 'popover settings';
-    const row = (who, mood) => {
-      const line = document.createElement('p');
-      line.className = 'mood-full';
-      const left = moodLeft(mood);
-      line.textContent = `${who}：` + (left > 0 ? `还剩 ${leftText(left)}` : '该更新心情了');
-      return line;
-    };
-    const note = document.createElement('p');
-    note.className = 'note';
-    note.textContent = '每 3 小时要更新一次心情，到时间聊天会先被盖住。';
-    menu.append(row('我', myMood), row(nameOf(other), otherPresence?.mood), note);
-    placeMenu(menu, $('#mood-left'), true);
-  });
   let gateTimer = 0;
   function checkMoodGate() {
     const due = moodDue();
@@ -605,7 +568,7 @@ async function start(role, issue, token, encodedKey) {
     '🛀', '🛏️', '🚃', '✈️', '🚗', '🏠',
     '💤', '🌧️', '☀️', '❄️', '💕', '🙏',
   ];
-  function openMood() {
+  function openMood(anchor) {
     closeMenu();
     const current = moodText(myMood) ? myMood : null;
     let emoji = current?.e || '', keep = Boolean(current && !current.until);
@@ -661,9 +624,9 @@ async function start(role, issue, token, encodedKey) {
     actions.append(save);
     menu.append(grid, input, durations, actions, note);
     paint();
-    placeMenu(menu, $('#self'), false);
+    placeMenu(menu, anchor instanceof Element ? anchor : $('#self'), false);
   }
-  $('#self').addEventListener('click', openMood);
+  $('#self').addEventListener('click', () => openMood());
   // Their mood can be cut short on a narrow screen: tap it to read all of it.
   function showTheirMood() {
     const mood = otherPresence?.mood, text = moodText(mood);
@@ -695,11 +658,12 @@ async function start(role, issue, token, encodedKey) {
   moodsPage.setAttribute('aria-label', '今天的心情');
   moodsPage.inert = true;
   moodsPage.innerHTML = '<div class="bar"><button class="icon back" type="button" aria-label="回到聊天">‹</button><h2>今天的心情</h2><span class="date"></span></div>'
+    + '<div class="stats"><div class="streak"><b></b><small></small></div><div class="clock"><b class="mine"></b><b class="theirs"></b><small>每 3 小时要更新一次心情</small></div></div>'
     + '<div class="who"><span class="them"></span><span class="me"></span></div><ol class="line"></ol>'
-    + '<p class="foot">每天 0 点（东京时间）自动清空 · 往左滑回到聊天</p>';
+    + '<div class="foot"><button class="update" type="button">更新心情</button><p>每天 0 点（东京时间）自动清空 · 往左滑回到聊天</p></div>';
   $('#veil').before(moodsPage); // the veil still covers it when the window is in the background
   const moodLine = moodsPage.querySelector('.line');
-  let moodsShown = '';
+  let moodsShown = '', moodsTick = 0;
   function paintMoods() {
     if (!moodsOpen) return;
     const theirs = dayMoods(otherPresence?.moods, otherPresence?.mood).map(x => ({ ...x, who: other }));
@@ -707,10 +671,19 @@ async function start(role, issue, token, encodedKey) {
     const all = [...theirs, ...mine].sort((x, y) => x.at - y.at);
     const [, month, day] = dayKey(now()).split('-');
     const date = `${Number(month)}月${Number(day)}日`; // Tokyo's day, the one the list is cut at
-    const sign = JSON.stringify([date, names, avatars, all]);
+    const [days, since] = streakLines();
+    const left = who => { const ms = moodLeft(who === role ? myMood : otherPresence?.mood); return ms > 0 ? leftText(ms) : '该更新了'; };
+    const clock = [`⏳ 我 ${left(role)}`, `${nameOf(other)} ${left(other)}`];
+    const soon = moodLeft(myMood) < 15 * MINUTE;
+    const sign = JSON.stringify([date, names, avatars, all, days, since, clock, soon]);
     if (sign === moodsShown) return; // nothing new: leave the page alone
     moodsShown = sign;
     moodsPage.querySelector('.date').textContent = date;
+    moodsPage.querySelector('.streak b').textContent = '〰 ' + days;
+    moodsPage.querySelector('.streak small').textContent = since;
+    moodsPage.querySelector('.clock .mine').textContent = clock[0];
+    moodsPage.querySelector('.clock .theirs').textContent = clock[1];
+    moodsPage.querySelector('.clock').classList.toggle('soon', soon);
     const head = (box, who, label) => {
       const img = document.createElement('img');
       img.className = 'avatar';
@@ -760,11 +733,14 @@ async function start(role, issue, token, encodedKey) {
     for (const el of [$('header'), panel, form]) el.inert = true;
     if (document.activeElement === draft) draft.blur();
     moodLine.lastElementChild?.scrollIntoView({ block: 'nearest' });
+    clearInterval(moodsTick);
+    moodsTick = setInterval(paintMoods, 20_000); // the clocks count down while it's open
     beat(false); // not reading the chat now
   }
   function closeMoods() {
     if (!moodsOpen) return;
     moodsOpen = false;
+    clearInterval(moodsTick);
     moodsPage.inert = true;
     moodsPage.classList.remove('open');
     moodsPage.style.transform = '';
@@ -776,6 +752,7 @@ async function start(role, issue, token, encodedKey) {
     markRead(); // back on the chat
   }
   moodsPage.querySelector('.back').addEventListener('click', closeMoods);
+  moodsPage.querySelector('.update').addEventListener('click', () => openMood(moodsPage.querySelector('.update')));
 
   // The swipe: finger right on the chat opens it, finger left on the page closes it. The page follows the finger.
   // Listeners are passive (scrolling never waits on them); only a mostly sideways move counts.
