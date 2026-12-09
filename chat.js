@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=85';
+} from './common.js?v=86';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 86, date: '12月9日', items: ['修好：对方已经切走或锁屏，这边还显示“在线”和波浪好一阵子。现在离开时会立刻告诉对方', '对方开着聊天但还没更新心情（看不到消息）时，显示“在线 · 待更新心情”，没有波浪；波浪只在对方真的在看聊天时出现'] },
   { v: 85, date: '12月8日', items: ['心情表情从 18 个扩充到 48 个：按心情、在做什么（吃饭、上班、学习、运动、追剧…）、在哪儿和天气分好排，往下滑能看到更多'] },
   { v: 84, date: '12月8日', items: ['看了对方发的小图或表情、点了回应，不会再把整张图重新上传一遍，国内那边更省流量、更快', '对方的视频还在上传时，不会反复重新下载已经收到的部分', '压缩视频时预览先停住，手机只处理一份视频，更省电更快', '电脑上可以直接粘贴视频发送', 'GitHub 限流期间，心跳和已读也一起暂停，恢复后再补'] },
   { v: 83, date: '12月5日', items: ['发视频的预览里也有“镜像”按钮，可以左右翻转后再发'] },
@@ -415,9 +416,10 @@ async function start(role, issue, token, encodedKey) {
     const tagline = $('#tagline');
     const presence = presenceText();
     tagline.textContent = presence || '还没上线过';
-    tagline.dataset.online = String(presence.startsWith('在线'));
-    // Both here at once: soft ripples around their avatar.
-    $('#peer-box').classList.toggle('together', presence.startsWith('在线'));
+    // Both here at once (really looking at the chat, not behind the mood gate): soft ripples around their avatar.
+    const here = theyAreHere();
+    tagline.dataset.online = String(here);
+    $('#peer-box').classList.toggle('together', here);
     tagline.hidden = false;
     // Their mood: the emoji as a badge on their avatar, the words as the top line (tap either to read it whole).
     const theirMood = moodText(otherPresence?.mood);
@@ -661,13 +663,16 @@ async function start(role, issue, token, encodedKey) {
   $('#seen').addEventListener('click', showTheirMood);
   $('#peer-mood').addEventListener('click', showTheirMood);
 
+  // Looking at the chat right now: on screen, in front, and past the mood gate (so new messages get read).
+  const theyAreHere = () => Boolean(otherPresence?.on && !otherPresence.gate && now() - otherPresence.seen < ONLINE_WINDOW);
+
   function presenceText() {
     const p = otherPresence;
     if (!p) return '';
     const t = now();
     const ago = t - p.seen;
     let seen;
-    if (p.on && ago < ONLINE_WINDOW) seen = '在线';
+    if (p.on && ago < ONLINE_WINDOW) seen = p.gate ? '在线 · 待更新心情' : '在线';
     else if (ago < MINUTE) seen = '刚刚在线';
     else if (ago < HOUR) seen = Math.floor(ago / MINUTE) + ' 分钟前在线';
     else seen = (dayOf(p.seen) === '今天' ? '' : dayOf(p.seen) + ' ') + timeOf(p.seen) + ' 在线';
@@ -726,11 +731,20 @@ async function start(role, issue, token, encodedKey) {
       const data = await openPresence(latest);
       if (data) {
         const before = otherPresence?.mood?.at;
-        otherPresence = { seen: latest.updated, on: !!data.on, opens: Array.isArray(data.opens) ? data.opens.filter(Number.isFinite) : [], mood: data.mood || null };
+        otherPresence = { seen: latest.updated, on: !!data.on, gate: !!data.gate, opens: Array.isArray(data.opens) ? data.opens.filter(Number.isFinite) : [], mood: data.mood || null };
         if (otherPresence.mood?.at !== before) render(); // their new mood shows as a line in the chat
       }
     }
     updateHeader();
+  }
+
+  let awayBody = '';
+  // Leaving (app switched away, screen locked, tab closed): say so right now, with a request that survives the page being frozen.
+  function leaveNow() {
+    if (!myPresence || !awayBody || rateUntil > Date.now()) return;
+    const shared = comments.get(myPresence);
+    if (shared?.presence?.o === 1 && shared.presence.d && shared.presence.d !== deviceId && now() - shared.updated < 65_000) return; // my other device is still open
+    api('PATCH', `${base}/comments/${myPresence}`, { body: awayBody }, {}, 15000, true).then(({ data }) => store(data)).catch(() => {});
   }
 
   async function beat(opened) {
@@ -753,7 +767,9 @@ async function start(role, issue, token, encodedKey) {
       const shared = myPresence && comments.get(myPresence);
       if (!on && shared?.presence?.o === 1 && shared.presence.d && shared.presence.d !== deviceId && now() - shared.updated < 65_000) return;
       // o: looking at the chat right now (plain, so the notify workflow can skip pushing to someone who is).
-      const body = PRESENCE + JSON.stringify({ f: role, o: looking ? 1 : 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on, opens: myOpens, mood: myMood });
+      const body = PRESENCE + JSON.stringify({ f: role, o: looking ? 1 : 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on, gate: on && moodDue(), opens: myOpens, mood: myMood });
+      // Ready in advance: leaving must go out at once, before the phone freezes the page (no time to encrypt then).
+      awayBody = PRESENCE + JSON.stringify({ f: role, o: 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on: false, opens: myOpens, mood: myMood });
       let data = null;
       if (myPresence) {
         try {
@@ -3718,10 +3734,11 @@ async function start(role, issue, token, encodedKey) {
       hiddenSince = 0;
     } else {
       hiddenSince = Date.now();
-      beat(false); // tell the other side we left
+      leaveNow(); // tell the other side we left (goes out even if the phone freezes the page next)
     }
   });
   setInterval(() => { if (document.visibilityState === 'visible') beat(false); }, BEAT);
+  window.addEventListener('pagehide', leaveNow); // closed or swiped away
   window.addEventListener('online', () => { failures = 0; poll(); }); // network back: catch up at once
   document.addEventListener('pointerdown', look, true);
   document.addEventListener('keydown', look, true);

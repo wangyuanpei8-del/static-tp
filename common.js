@@ -37,7 +37,8 @@ export function decodeName(encoded) {
 export function makeApi(token) {
   // timeout: how long the request may go without progress. A big answer on a slow link keeps
   // going while bytes arrive; only a stalled one is given up (then retried by the caller).
-  return async function api(method, path, body, headers = {}, timeout = 15000) {
+  // keepalive: the request still goes out when the page is being hidden or closed (iPhone freezes it right after).
+  return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false) {
     const controller = new AbortController();
     let timer = setTimeout(() => controller.abort(), timeout);
     const alive = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeout); };
@@ -56,6 +57,7 @@ export function makeApi(token) {
         credentials: 'omit',
         referrerPolicy: 'no-referrer',
         signal: controller.signal,
+        keepalive,
       });
       if (response.status === 304 || response.status === 204) return { status: response.status, headers: response.headers, data: null };
       alive();
