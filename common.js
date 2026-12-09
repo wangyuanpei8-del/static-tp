@@ -38,7 +38,10 @@ export function makeApi(token) {
   // timeout: how long the request may go without progress. A big answer on a slow link keeps
   // going while bytes arrive; only a stalled one is given up (then retried by the caller).
   // keepalive: the request still goes out when the page is being hidden or closed (iPhone freezes it right after).
-  return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false) {
+  // onSent(bytes): with it, the request goes through XMLHttpRequest, the only way a page can see how much of
+  // a big upload is out (used for picture and clip pieces, to show real progress).
+  return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false, onSent = null) {
+    if (onSent) return sendWatched(method, path, body, headers, timeout, onSent);
     const controller = new AbortController();
     let timer = setTimeout(() => controller.abort(), timeout);
     const alive = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeout); };
@@ -88,6 +91,46 @@ export function makeApi(token) {
       clearTimeout(timer);
     }
   };
+
+  function sendWatched(method, path, body, headers, timeout, onSent) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, API + path);
+      const all = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json', ...headers };
+      for (const [name, value] of Object.entries(all)) xhr.setRequestHeader(name, value);
+      // Same rule as fetch above: only a request that stops moving is given up.
+      let timer = 0;
+      const alive = () => { clearTimeout(timer); timer = setTimeout(() => xhr.abort(), timeout); };
+      xhr.upload.onprogress = event => { alive(); onSent(event.loaded); };
+      xhr.onprogress = alive;
+      const fail = message => { clearTimeout(timer); const error = new Error(message); error.name = 'AbortError'; reject(error); };
+      xhr.onabort = () => fail('timeout');
+      xhr.onerror = () => fail('network');
+      xhr.onload = () => {
+        clearTimeout(timer);
+        const responseHeaders = new Headers();
+        for (const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)) {
+          const at = line.indexOf(':');
+          if (at > 0) try { responseHeaders.append(line.slice(0, at).trim(), line.slice(at + 1).trim()); } catch {}
+        }
+        let data = null;
+        try { data = JSON.parse(xhr.responseText); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) return resolve({ status: xhr.status, headers: responseHeaders, data });
+        const error = new Error(data?.message || 'HTTP ' + xhr.status);
+        error.status = xhr.status;
+        if (xhr.status === 403 || xhr.status === 429) {
+          const after = Number(responseHeaders.get('retry-after'));
+          const reset = Number(responseHeaders.get('x-ratelimit-reset'));
+          if (after > 0) error.retryAfter = after * 1000;
+          else if (responseHeaders.get('x-ratelimit-remaining') === '0' && reset > 0) error.retryAfter = Math.max(1000, reset * 1000 - Date.now());
+          else if (/rate limit/i.test(error.message)) error.retryAfter = 60_000;
+        }
+        reject(error);
+      };
+      alive();
+      xhr.send(JSON.stringify(body));
+    });
+  }
 }
 
 export async function importKey(encoded) {
