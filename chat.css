@@ -133,7 +133,7 @@ header p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #messages > li.event { align-self: center; max-width: 90%; color: var(--muted); font-size: .72rem; text-align: center; padding: .1rem .5rem; margin: .2rem 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #messages > li.day { align-self: center; color: var(--muted); font-size: .72rem; padding: .15rem .7rem; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); margin: .3rem 0; }
 
-.msg { display: grid; justify-items: start; gap: .25rem; touch-action: pan-y; transition: transform .2s ease; position: relative; }
+.msg { display: grid; justify-items: start; gap: .25rem; touch-action: pan-y; position: relative; }
 .msg[data-mine="true"] { justify-items: end; }
 /* Avatar column on the outer side, shown beside the first bubble of a run. */
 .msg[data-mine="false"] { grid-template-columns: 2.1rem minmax(0, 1fr); column-gap: .45rem; }
@@ -146,7 +146,6 @@ header p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .msg.follow > .avatar { visibility: hidden; }
 .avatar { width: 2.1rem; height: 2.1rem; border-radius: 50%; object-fit: cover; background: var(--raised); box-shadow: 0 0 0 1px var(--line); }
 #peer { flex: none; width: 2.6rem; height: 2.6rem; }
-.msg.swiping { transition: none; }
 .msg.grouped:not(.peek) > .meta { display: none; }
 .msg.grouped { margin-bottom: -.4rem; }
 .msg.grouped:has(.reacts) { margin-bottom: .2rem; }
@@ -468,3 +467,30 @@ main::before {
 .bubble.video video:fullscreen { object-fit: contain; background: #000; border-radius: 0; }
 .bubble.video video:-webkit-full-screen { object-fit: contain; background: #000; border-radius: 0; }
 #preview.video .stage video.flipped { transform: scaleX(-1); }
+
+/* ---------- today's moods (swipe right) ---------- */
+#moods { position: absolute; inset: 0; z-index: 3; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; background: var(--grain), var(--panel); transform: translate3d(-100%, 0, 0); transition: transform .26s cubic-bezier(.2, .8, .2, 1); visibility: hidden; touch-action: pan-y; }
+#moods.open, #moods.drag { visibility: visible; }
+#moods.open { transform: none; }
+#moods.drag { transition: none; }
+body.moods-open #jump { display: none; }
+#moods .bar { display: flex; align-items: center; gap: .5rem; padding: max(.4rem, env(safe-area-inset-top)) clamp(.9rem, 4vw, 1.5rem) .4rem .4rem; border-bottom: 1px solid var(--line); min-height: 3.2rem; }
+#moods .bar h2 { margin: 0; font-size: 1rem; font-weight: 600; }
+#moods .bar .date { margin-left: auto; color: var(--muted); font-size: .78rem; }
+#moods .back { font-size: 1.6rem; line-height: 1; min-width: 2.4rem; min-height: 2.4rem; background: none; color: var(--text); box-shadow: none; }
+#moods .who { display: grid; grid-template-columns: 1fr 1fr; padding: .7rem clamp(.9rem, 4vw, 1.5rem) .3rem; font-size: .78rem; color: var(--muted); }
+#moods .who span { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+#moods .who span span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#moods .who .me { flex-direction: row-reverse; }
+#moods .who .avatar { width: 1.6rem; height: 1.6rem; }
+#moods .line { position: relative; list-style: none; margin: 0; padding: .6rem clamp(.9rem, 4vw, 1.5rem) 1.2rem; overflow-y: auto; overscroll-behavior: contain; display: grid; align-content: start; gap: .55rem; }
+#moods .line::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line); }
+#moods .line li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 3.2rem minmax(0, 1fr); align-items: center; }
+#moods .line li time { grid-column: 2; grid-row: 1; justify-self: center; font-size: .7rem; color: var(--muted); background: var(--panel); padding: .1rem .2rem; font-variant-numeric: tabular-nums; }
+#moods .line li .card { grid-row: 1; display: flex; align-items: center; gap: .45rem; max-width: 100%; padding: .45rem .7rem; border-radius: .9rem; background: var(--theirs); color: var(--theirs-text); border: 1px solid var(--line); font: inherit; font-size: .9rem; text-align: left; min-height: 0; box-shadow: none; text-shadow: none; }
+#moods .line li[data-mine="false"] .card { grid-column: 1; justify-self: end; cursor: pointer; }
+#moods .line li[data-mine="true"] .card { grid-column: 3; justify-self: start; background: var(--mine); color: var(--mine-text); border-color: transparent; }
+#moods .line .card .e { font-size: 1.3rem; line-height: 1; }
+#moods .line .card .t { overflow-wrap: anywhere; }
+#moods .line li.none { display: block; text-align: center; color: var(--muted); font-size: .85rem; padding: 2rem 0; background: var(--panel); }
+#moods .foot { margin: 0; padding: .5rem 1rem max(.7rem, env(safe-area-inset-bottom)); text-align: center; color: var(--muted); font-size: .7rem; border-top: 1px solid var(--line); }

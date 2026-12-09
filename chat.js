@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=86';
+} from './common.js?v=87';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 87, date: '12月9日', items: ['在聊天里往右滑，打开“今天的心情”：两个人今天每次换的心情按时间排好，每天 0 点（东京时间）自动清空。往左滑回到聊天，电脑在 ⋯ 里打开', '点对方的某条心情就能回复它', '去掉了往左拖消息回复的手势，长按消息在菜单里点“回复”就行'] },
   { v: 86, date: '12月9日', items: ['修好：对方已经切走或锁屏，这边还显示“在线”和波浪好一阵子。现在离开时会立刻告诉对方', '对方开着聊天但还没更新心情（看不到消息）时，显示“在线 · 待更新心情”，没有波浪；波浪只在对方真的在看聊天时出现'] },
   { v: 85, date: '12月8日', items: ['心情表情从 18 个扩充到 48 个：按心情、在做什么（吃饭、上班、学习、运动、追剧…）、在哪儿和天气分好排，往下滑能看到更多'] },
   { v: 84, date: '12月8日', items: ['看了对方发的小图或表情、点了回应，不会再把整张图重新上传一遍，国内那边更省流量、更快', '对方的视频还在上传时，不会反复重新下载已经收到的部分', '压缩视频时预览先停住，手机只处理一份视频，更省电更快', '电脑上可以直接粘贴视频发送', 'GitHub 限流期间，心跳和已读也一起暂停，恢复后再补'] },
@@ -355,6 +356,10 @@ async function start(role, issue, token, encodedKey) {
   // My mood: { e: emoji, t: short text, until: ms (0 = keep), at: when set }. Travels in my presence comment.
   const moodKey = 'notes-mood:' + repo + ':' + issue + ':' + role;
   let myMood = (() => { try { return JSON.parse(localStorage.getItem(moodKey)) || null; } catch { return null; } })();
+  // Today's moods, oldest first: [{ e, t, at }]. Also in my presence comment, so the other person (and my other device) sees the day.
+  const moodLogKey = moodKey + ':log';
+  let myMoodLog = (() => { try { const list = JSON.parse(localStorage.getItem(moodLogKey)); return Array.isArray(list) ? list : []; } catch { return []; } })();
+  let moodsOpen = false; // the day's moods page covers the chat
   const presenceCache = new Map();
   let beating = false, beatAgain = false;
   let hiddenSince = document.visibilityState === 'visible' ? 0 : 1;
@@ -457,6 +462,7 @@ async function start(role, issue, token, encodedKey) {
     clock.classList.toggle('soon', left > 0 && left < 15 * MINUTE);
     clock.setAttribute('aria-label', `离下次必须更新心情还有 ${clock.textContent}`);
     checkMoodGate();
+    paintMoods();
   }
 
   // ---------- streak: days in a row that both people sent at least one message ----------
@@ -518,6 +524,23 @@ async function start(role, issue, token, encodedKey) {
     return moodParts(mood).filter(Boolean).join(' ');
   }
 
+  // Only today's moods (Tokyo calendar, same midnight for both), each once, oldest first.
+  function dayMoods(list, current) {
+    const today = dayKey(now()), seen = new Set(), out = [];
+    for (const x of [...(Array.isArray(list) ? list : []), current]) {
+      if (!x || typeof x !== 'object' || !Number.isFinite(x.at) || seen.has(x.at) || dayKey(x.at) !== today) continue;
+      const [e, t] = moodParts(x);
+      if (!e && !t) continue; // a cleared mood
+      seen.add(x.at);
+      out.push({ e, t, at: x.at });
+    }
+    return out.sort((x, y) => x.at - y.at).slice(-40);
+  }
+  function keepMoodLog(list) {
+    myMoodLog = dayMoods(list);
+    try { localStorage.setItem(moodLogKey, JSON.stringify(myMoodLog)); } catch {}
+  }
+
   // Every 3 hours each person has to set their mood again before the chat shows (and before typing).
   const MOOD_EVERY = 3 * HOUR;
   const moodDue = () => !moodText(myMood) || !Number.isFinite(myMood.at) || now() - myMood.at >= MOOD_EVERY;
@@ -550,7 +573,7 @@ async function start(role, issue, token, encodedKey) {
     if (moodGate.hidden === !due) return;
     moodGate.hidden = !due;
     document.body.classList.toggle('mood-due', due);
-    form.inert = due;
+    form.inert = due || moodsOpen;
     if (due) { if (document.activeElement === draft) draft.blur(); }
     else {
       markRead(); // the chat is back in view
@@ -561,8 +584,10 @@ async function start(role, issue, token, encodedKey) {
   moodGate.querySelector('button').addEventListener('click', openMood);
 
   function setMood(mood) {
+    const before = myMood;
     myMood = mood || { at: now() }; // a cleared mood keeps its time, so my other phone clears too
     try { localStorage.setItem(moodKey, JSON.stringify(myMood)); } catch {}
+    keepMoodLog([...myMoodLog, before, myMood]); // the one it replaces too (set before the day's list existed)
     updateHeader();
     render();
     beat(false); // out now, not at the next heartbeat
@@ -663,8 +688,145 @@ async function start(role, issue, token, encodedKey) {
   $('#seen').addEventListener('click', showTheirMood);
   $('#peer-mood').addEventListener('click', showTheirMood);
 
+  // ---------- today's moods: swipe right for a page with both people's moods of the day ----------
+  // Nothing extra is fetched: each person's list rides in their presence comment and is cut at Tokyo midnight.
+  const moodsPage = document.createElement('section');
+  moodsPage.id = 'moods';
+  moodsPage.setAttribute('aria-label', '今天的心情');
+  moodsPage.inert = true;
+  moodsPage.innerHTML = '<div class="bar"><button class="icon back" type="button" aria-label="回到聊天">‹</button><h2>今天的心情</h2><span class="date"></span></div>'
+    + '<div class="who"><span class="them"></span><span class="me"></span></div><ol class="line"></ol>'
+    + '<p class="foot">每天 0 点（东京时间）自动清空 · 往左滑回到聊天</p>';
+  $('#veil').before(moodsPage); // the veil still covers it when the window is in the background
+  const moodLine = moodsPage.querySelector('.line');
+  let moodsShown = '';
+  function paintMoods() {
+    if (!moodsOpen) return;
+    const theirs = dayMoods(otherPresence?.moods, otherPresence?.mood).map(x => ({ ...x, who: other }));
+    const mine = dayMoods(myMoodLog, myMood).map(x => ({ ...x, who: role }));
+    const all = [...theirs, ...mine].sort((x, y) => x.at - y.at);
+    const [, month, day] = dayKey(now()).split('-');
+    const date = `${Number(month)}月${Number(day)}日`; // Tokyo's day, the one the list is cut at
+    const sign = JSON.stringify([date, names, avatars, all]);
+    if (sign === moodsShown) return; // nothing new: leave the page alone
+    moodsShown = sign;
+    moodsPage.querySelector('.date').textContent = date;
+    const head = (box, who, label) => {
+      const img = document.createElement('img');
+      img.className = 'avatar';
+      img.alt = '';
+      img.src = avatarOf(who);
+      const name = document.createElement('span');
+      name.textContent = label;
+      box.replaceChildren(img, name);
+    };
+    head(moodsPage.querySelector('.them'), other, nameOf(other));
+    head(moodsPage.querySelector('.me'), role, '我');
+    const rows = all.map(x => {
+      const li = document.createElement('li');
+      li.dataset.mine = String(x.who === role);
+      const card = document.createElement(x.who === role ? 'div' : 'button');
+      card.className = 'card';
+      if (x.who !== role) {
+        card.type = 'button';
+        card.title = '回复这条心情';
+        card.addEventListener('click', () => { closeMoods(); setMoodReply([x.e, x.t].filter(Boolean).join(' ')); });
+      }
+      if (x.e) { const e = document.createElement('span'); e.className = 'e'; e.textContent = x.e; card.append(e); }
+      if (x.t) { const t = document.createElement('span'); t.className = 't'; t.textContent = x.t; card.append(t); }
+      const time = document.createElement('time');
+      time.textContent = timeOf(x.at);
+      li.append(card, time);
+      return li;
+    });
+    if (!rows.length) {
+      const li = document.createElement('li');
+      li.className = 'none';
+      li.textContent = '今天还没有心情记录';
+      rows.push(li);
+    }
+    moodLine.replaceChildren(...rows);
+  }
+  function openMoods() {
+    if (moodsOpen || locked) return;
+    closeMenu();
+    moodsOpen = true;
+    moodsShown = '';
+    paintMoods();
+    moodsPage.inert = false;
+    moodsPage.classList.add('open');
+    moodsPage.style.transform = '';
+    document.body.classList.add('moods-open');
+    for (const el of [$('header'), panel, form]) el.inert = true;
+    if (document.activeElement === draft) draft.blur();
+    moodLine.lastElementChild?.scrollIntoView({ block: 'nearest' });
+    beat(false); // not reading the chat now
+  }
+  function closeMoods() {
+    if (!moodsOpen) return;
+    moodsOpen = false;
+    moodsPage.inert = true;
+    moodsPage.classList.remove('open');
+    moodsPage.style.transform = '';
+    document.body.classList.remove('moods-open');
+    $('header').inert = false;
+    panel.inert = false;
+    form.inert = moodDue();
+    beat(false);
+    markRead(); // back on the chat
+  }
+  moodsPage.querySelector('.back').addEventListener('click', closeMoods);
+
+  // The swipe: finger right on the chat opens it, finger left on the page closes it. The page follows the finger.
+  // Listeners are passive (scrolling never waits on them); only a mostly sideways move counts.
+  {
+    let x0 = 0, y0 = 0, dx = 0, mode = '', drag = false;
+    const width = () => moodsPage.offsetWidth || 1;
+    document.addEventListener('touchstart', event => {
+      mode = '';
+      drag = false;
+      if (event.touches.length !== 1 || locked || menu || $('#viewer') || $('#preview') || $('#changes')) return;
+      const target = event.target;
+      if (moodsOpen ? !moodsPage.contains(target) : !(panel.contains(target) || target === moodGate || moodGate.contains(target))) return;
+      if (target.closest?.('video, input, textarea')) return;
+      x0 = event.touches[0].clientX;
+      y0 = event.touches[0].clientY;
+      dx = 0;
+      mode = moodsOpen ? 'close' : 'open';
+    }, { passive: true });
+    document.addEventListener('touchmove', event => {
+      if (!mode) return;
+      const moveX = event.touches[0].clientX - x0, moveY = event.touches[0].clientY - y0;
+      if (!drag) {
+        if (Math.abs(moveX) < 12 && Math.abs(moveY) < 12) return;
+        // Up/down (scrolling), or the wrong way: not ours.
+        if (Math.abs(moveX) < Math.abs(moveY) * 1.5 || (mode === 'open' ? moveX < 0 : moveX > 0)) { mode = ''; return; }
+        drag = true;
+        moodsPage.classList.add('drag');
+        x0 += moveX > 0 ? 12 : -12; // no jump when it starts following
+      }
+      const w = width();
+      dx = mode === 'open' ? Math.min(w, Math.max(0, moveX)) : Math.max(-w, Math.min(0, moveX));
+      moodsPage.style.transform = `translate3d(${mode === 'open' ? dx - w : dx}px, 0, 0)`;
+    }, { passive: true });
+    const end = event => {
+      if (!mode) return;
+      const was = mode;
+      mode = '';
+      if (!drag) return;
+      drag = false;
+      moodsPage.classList.remove('drag');
+      const far = Math.abs(dx) > Math.min(90, width() * .3) && event.type === 'touchend';
+      if (was === 'open' && far) openMoods();
+      else if (was === 'close' && far) closeMoods();
+      else moodsPage.style.transform = '';
+    };
+    document.addEventListener('touchend', end, { passive: true });
+    document.addEventListener('touchcancel', end, { passive: true });
+  }
+
   // Looking at the chat right now: on screen, in front, and past the mood gate (so new messages get read).
-  const theyAreHere = () => Boolean(otherPresence?.on && !otherPresence.gate && now() - otherPresence.seen < ONLINE_WINDOW);
+  const theyAreHere = () => Boolean(otherPresence?.on && !otherPresence.gate && !otherPresence.aside && now() - otherPresence.seen < ONLINE_WINDOW);
 
   function presenceText() {
     const p = otherPresence;
@@ -672,7 +834,7 @@ async function start(role, issue, token, encodedKey) {
     const t = now();
     const ago = t - p.seen;
     let seen;
-    if (p.on && ago < ONLINE_WINDOW) seen = p.gate ? '在线 · 待更新心情' : '在线';
+    if (p.on && ago < ONLINE_WINDOW) seen = p.gate ? '在线 · 待更新心情' : p.aside ? '在线 · 在看今天的心情' : '在线';
     else if (ago < MINUTE) seen = '刚刚在线';
     else if (ago < HOUR) seen = Math.floor(ago / MINUTE) + ' 分钟前在线';
     else seen = (dayOf(p.seen) === '今天' ? '' : dayOf(p.seen) + ' ') + timeOf(p.seen) + ' 在线';
@@ -714,6 +876,7 @@ async function start(role, issue, token, encodedKey) {
       for (const c of mine) {
         const data = await openPresence(c);
         if (Array.isArray(data?.opens)) myOpens = [...new Set([...data.opens.filter(Number.isFinite), ...myOpens])].sort((a, b) => a - b);
+        if (Array.isArray(data?.moods)) keepMoodLog([...myMoodLog, ...data.moods]);
         // Set on another phone more recently: take it (a cleared mood is just { at }).
         if (data?.mood && typeof data.mood === 'object' && data.mood.at > (myMood?.at || 0)) {
           myMood = data.mood;
@@ -731,7 +894,7 @@ async function start(role, issue, token, encodedKey) {
       const data = await openPresence(latest);
       if (data) {
         const before = otherPresence?.mood?.at;
-        otherPresence = { seen: latest.updated, on: !!data.on, gate: !!data.gate, opens: Array.isArray(data.opens) ? data.opens.filter(Number.isFinite) : [], mood: data.mood || null };
+        otherPresence = { seen: latest.updated, on: !!data.on, gate: !!data.gate, aside: !!data.aside, opens: Array.isArray(data.opens) ? data.opens.filter(Number.isFinite) : [], mood: data.mood || null, moods: Array.isArray(data.moods) ? data.moods : [] };
         if (otherPresence.mood?.at !== before) render(); // their new mood shows as a line in the chat
       }
     }
@@ -761,15 +924,15 @@ async function start(role, issue, token, encodedKey) {
       const on = focused();
       // Looking = the chat itself is visible: behind the mood gate the page is open (still shown online)
       // but nothing can be read, so the phone must still get its push.
-      const looking = on && !moodDue();
+      const looking = on && !moodDue() && !moodsOpen;
       // Same person on two devices (computer + phone) shares one record: leaving one must not
       // mark them away while the other, beating within the last minute, is still open.
       const shared = myPresence && comments.get(myPresence);
       if (!on && shared?.presence?.o === 1 && shared.presence.d && shared.presence.d !== deviceId && now() - shared.updated < 65_000) return;
       // o: looking at the chat right now (plain, so the notify workflow can skip pushing to someone who is).
-      const body = PRESENCE + JSON.stringify({ f: role, o: looking ? 1 : 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on, gate: on && moodDue(), opens: myOpens, mood: myMood });
+      const body = PRESENCE + JSON.stringify({ f: role, o: looking ? 1 : 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on, gate: on && moodDue(), aside: on && moodsOpen, opens: myOpens, mood: myMood, moods: dayMoods(myMoodLog, myMood) });
       // Ready in advance: leaving must go out at once, before the phone freezes the page (no time to encrypt then).
-      awayBody = PRESENCE + JSON.stringify({ f: role, o: 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on: false, opens: myOpens, mood: myMood });
+      awayBody = PRESENCE + JSON.stringify({ f: role, o: 0, d: deviceId }) + '\n' + await encryptJson(key, 'pc1p|' + role, { on: false, opens: myOpens, mood: myMood, moods: dayMoods(myMoodLog, myMood) });
       let data = null;
       if (myPresence) {
         try {
@@ -1353,7 +1516,7 @@ async function start(role, issue, token, encodedKey) {
   }
 
   function markRead() {
-    if (!focused() || !veil.hidden || fullScreenPicture() || moodDue()) return; // a full-screen picture or the mood gate covers the chat
+    if (!focused() || !veil.hidden || fullScreenPicture() || moodDue() || moodsOpen) return; // a full-screen picture or the mood gate covers the chat
     if (rateUntil > Date.now()) return; // GitHub asked us to wait: marked once it's over
     for (const message of messages.values()) {
       if (message.from !== other || !message.complete || message.marking || message.readAt) continue;
@@ -2956,8 +3119,6 @@ async function start(role, issue, token, encodedKey) {
     let timer = null;
     let startX = 0;
     let startY = 0;
-    let dx = 0;
-    let tracking = false;
 
     li.addEventListener('click', event => {
       if (li.classList.contains('grouped') && !event.target.closest('img, .quote, button')) li.classList.toggle('peek');
@@ -2976,37 +3137,14 @@ async function start(role, issue, token, encodedKey) {
       if (event.pointerType === 'mouse' || event.target.closest('button')) return;
       startX = event.clientX;
       startY = event.clientY;
-      dx = 0;
-      tracking = true;
-      timer = setTimeout(() => {
-        tracking = false;
-        openMenu(getMessage(), li.querySelector('.bubble') || li);
-      }, 480);
+      clearTimeout(timer);
+      // Long press: the menu (reply, react, copy …).
+      timer = setTimeout(() => openMenu(getMessage(), li.querySelector('.bubble') || li), 480);
     });
     li.addEventListener('pointermove', event => {
-      if (!tracking) return;
-      const moveX = event.clientX - startX;
-      const moveY = event.clientY - startY;
-      if (Math.abs(moveX) > 8 || Math.abs(moveY) > 8) clearTimeout(timer);
-      if (Math.abs(moveY) > Math.abs(moveX) && Math.abs(moveY) > 10) { tracking = false; reset(); return; }
-      dx = Math.min(0, Math.max(-90, moveX));
-      if (dx < -4) {
-        li.classList.add('swiping');
-        li.style.transform = `translateX(${dx}px)`;
-      }
+      if (Math.abs(event.clientX - startX) > 8 || Math.abs(event.clientY - startY) > 8) clearTimeout(timer);
     });
-    // Only a real lift of the finger replies; a cancelled or wandering gesture just springs back.
-    const end = event => {
-      clearTimeout(timer);
-      if (event.type === 'pointerup' && tracking && dx < -60) setReply(getMessage());
-      tracking = false;
-      reset();
-    };
-    const reset = () => {
-      li.classList.remove('swiping');
-      li.style.transform = '';
-      dx = 0;
-    };
+    const end = () => clearTimeout(timer);
     li.addEventListener('pointerup', end);
     li.addEventListener('pointercancel', end);
     li.addEventListener('pointerleave', end);
@@ -3021,7 +3159,8 @@ async function start(role, issue, token, encodedKey) {
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || locked) return;
     const covered = menu || $('#viewer') || $('#preview');
-    if (covered) { closeMenu(); $('#viewer')?.remove(); closePreview(); updateVeil(); markRead(); }
+    if (!covered && moodsOpen) closeMoods();
+    else if (covered) { closeMenu(); $('#viewer')?.remove(); closePreview(); updateVeil(); markRead(); }
     else if (!$('#reply-bar').hidden) takeReply(); // Esc also drops a reply that's being written
   });
   // On a computer: just start typing. A key pressed anywhere outside a text field goes into the message box.
@@ -3031,7 +3170,7 @@ async function start(role, issue, token, encodedKey) {
     if (!(event.key.length === 1 || event.key === 'Process') || event.key === ' ' && document.activeElement?.tagName === 'BUTTON') return;
     const at = document.activeElement;
     if (at === draft || at?.closest?.('input, textarea, select, [contenteditable]')) return;
-    if ($('#viewer') || $('#preview') || form.hidden || (menu && !menu.classList.contains('sticker-panel'))) return;
+    if ($('#viewer') || $('#preview') || form.hidden || moodsOpen || (menu && !menu.classList.contains('sticker-panel'))) return;
     draft.focus({ preventScroll: true }); // the key then lands in the box
   });
   panel.addEventListener('scroll', () => { if (menu && !menu.classList.contains('settings')) closeMenu(); }, { passive: true });
@@ -3263,6 +3402,7 @@ async function start(role, issue, token, encodedKey) {
 
     const group = label => { const head = document.createElement('p'); head.className = 'group'; head.textContent = label; menu.append(head); };
     const light = currentTheme() === 'light';
+    menu.append(menuItem('今天的心情', () => { closeMenu(); openMoods(); }));
     group('外观');
     menu.append(toggleItem('深色模式', !light, () => { setTheme(light ? 'dark' : 'light'); closeMenu(); openSettings(); }));
     menu.append(fontRow());
