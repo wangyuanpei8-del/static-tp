@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=89';
+} from './common.js?v=90';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -43,6 +43,19 @@ if (window.visualViewport) {
   visualViewport.addEventListener('resize', queueFit);
   visualViewport.addEventListener('scroll', queueFit);
   addEventListener('orientationchange', () => setTimeout(() => { full = 0; queueFit(); }, 300)); // a new shape: measure again
+  // Back from the background, or the keyboard just closed: iOS doesn't always say so (no resize event), which
+  // left the app pushed up with the header above the screen until it was reopened. Measure again, and with no
+  // keyboard put the page back at the very top.
+  const settle = () => {
+    for (const wait of [0, 250, 700]) setTimeout(() => {
+      fit();
+      if (!document.documentElement.hasAttribute('data-keyboard') && (scrollY || document.scrollingElement?.scrollTop)) scrollTo(0, 0);
+    }, wait);
+  };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') settle(); });
+  addEventListener('pageshow', settle);
+  addEventListener('focus', settle);
+  document.addEventListener('focusout', event => { if (event.target?.matches?.('textarea, input')) settle(); });
   fit();
 }
 
@@ -80,6 +93,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 90, date: '12月9日', items: ['修好：打开 App 时顶部（头像、心情、在线状态）偶尔被推出屏幕、要重新打开才回来。现在每次回到 App、收起键盘时都会重新对准屏幕'] },
   { v: 89, date: '12月9日', items: ['修好：刚打开聊天时马上点回应，偶尔会把“已读”冲掉（对方看到未读，消息也晚删）', '手机存储不够时先保住文字消息，并提醒图片和视频要等发完再离开', '“今天的心情”关闭时也会滑回去，不再突然消失；有新消息时右上角显示 💬 数字，点一下回到聊天', '表情收藏只属于自己这个聊天和身份：这台手机打开别的链接时不会混进去', '在心情页和聊天之间来回滑时，在线状态只更新一次'] },
   { v: 88, date: '12月9日', items: ['“连续聊天天数”和“心情倒计时”从顶部挪到了“今天的心情”页里（往右滑），顶部更清爽', '“今天的心情”页底部加了“更新心情”按钮'] },
   { v: 87, date: '12月9日', items: ['在聊天里往右滑，打开“今天的心情”：两个人今天每次换的心情按时间排好，每天 0 点（东京时间）自动清空。往左滑回到聊天，电脑在 ⋯ 里打开', '点对方的某条心情就能回复它', '去掉了往左拖消息回复的手势，长按消息在菜单里点“回复”就行'] },
