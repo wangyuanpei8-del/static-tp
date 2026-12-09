@@ -461,13 +461,16 @@ main::before {
 #preview.video .stage video.flipped { transform: scaleX(-1); }
 
 /* ---------- today's moods (swipe right) ---------- */
-#moods { position: absolute; inset: 0; z-index: 3; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; background: var(--grain), var(--panel); transform: translate3d(-100%, 0, 0); transition: transform .26s cubic-bezier(.2, .8, .2, 1); visibility: hidden; touch-action: pan-y; }
-#moods.open, #moods.drag { visibility: visible; }
+#moods { position: absolute; inset: 0; z-index: 3; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; background: var(--grain), var(--panel); transform: translate3d(-100%, 0, 0); transition: transform .26s cubic-bezier(.2, .8, .2, 1), visibility 0s linear .26s; visibility: hidden; touch-action: pan-y; }
+/* Hidden only after it has slid away, so closing slides too. */
+#moods.open, #moods.drag { visibility: visible; transition: transform .26s cubic-bezier(.2, .8, .2, 1), visibility 0s; }
 #moods.open { transform: none; }
 #moods.drag { transition: none; }
 body.moods-open #jump { display: none; }
 #moods .bar { display: flex; align-items: center; gap: .5rem; padding: max(.4rem, env(safe-area-inset-top)) clamp(.9rem, 4vw, 1.5rem) .4rem .4rem; border-bottom: 1px solid var(--line); min-height: 3.2rem; }
 #moods .bar h2 { margin: 0; font-size: 1rem; font-weight: 600; }
+#moods .bar .unread { margin-left: auto; min-height: 1.8rem; padding: 0 .7rem; border-radius: 999px; font-size: .78rem; font-weight: 600; animation: pop .2s ease-out; }
+#moods .bar .unread:not([hidden]) + .date { margin-left: .4rem; }
 #moods .bar .date { margin-left: auto; color: var(--muted); font-size: .78rem; }
 #moods .back { font-size: 1.6rem; line-height: 1; min-width: 2.4rem; min-height: 2.4rem; background: none; color: var(--text); box-shadow: none; }
 #moods .who { display: grid; grid-template-columns: 1fr 1fr; padding: .7rem clamp(.9rem, 4vw, 1.5rem) .3rem; font-size: .78rem; color: var(--muted); }

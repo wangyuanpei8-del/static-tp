@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=88';
+} from './common.js?v=89';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -80,6 +80,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 89, date: '12月9日', items: ['修好：刚打开聊天时马上点回应，偶尔会把“已读”冲掉（对方看到未读，消息也晚删）', '手机存储不够时先保住文字消息，并提醒图片和视频要等发完再离开', '“今天的心情”关闭时也会滑回去，不再突然消失；有新消息时右上角显示 💬 数字，点一下回到聊天', '表情收藏只属于自己这个聊天和身份：这台手机打开别的链接时不会混进去', '在心情页和聊天之间来回滑时，在线状态只更新一次'] },
   { v: 88, date: '12月9日', items: ['“连续聊天天数”和“心情倒计时”从顶部挪到了“今天的心情”页里（往右滑），顶部更清爽', '“今天的心情”页底部加了“更新心情”按钮'] },
   { v: 87, date: '12月9日', items: ['在聊天里往右滑，打开“今天的心情”：两个人今天每次换的心情按时间排好，每天 0 点（东京时间）自动清空。往左滑回到聊天，电脑在 ⋯ 里打开', '点对方的某条心情就能回复它', '去掉了往左拖消息回复的手势，长按消息在菜单里点“回复”就行'] },
   { v: 86, date: '12月9日', items: ['修好：对方已经切走或锁屏，这边还显示“在线”和波浪好一阵子。现在离开时会立刻告诉对方', '对方开着聊天但还没更新心情（看不到消息）时，显示“在线 · 待更新心情”，没有波浪；波浪只在对方真的在看聊天时出现'] },
@@ -361,6 +362,7 @@ async function start(role, issue, token, encodedKey) {
   const moodLogKey = moodKey + ':log';
   let myMoodLog = (() => { try { const list = JSON.parse(localStorage.getItem(moodLogKey)); return Array.isArray(list) ? list : []; } catch { return []; } })();
   let moodsOpen = false; // the day's moods page covers the chat
+  let moodsBadge = null;  // its "new messages" button, once the page exists
   const presenceCache = new Map();
   let beating = false, beatAgain = false;
   let hiddenSince = document.visibilityState === 'visible' ? 0 : 1;
@@ -657,7 +659,7 @@ async function start(role, issue, token, encodedKey) {
   moodsPage.id = 'moods';
   moodsPage.setAttribute('aria-label', '今天的心情');
   moodsPage.inert = true;
-  moodsPage.innerHTML = '<div class="bar"><button class="icon back" type="button" aria-label="回到聊天">‹</button><h2>今天的心情</h2><span class="date"></span></div>'
+  moodsPage.innerHTML = '<div class="bar"><button class="icon back" type="button" aria-label="回到聊天">‹</button><h2>今天的心情</h2><button class="unread" type="button" hidden></button><span class="date"></span></div>'
     + '<div class="stats"><div class="streak"><b></b><small></small></div><div class="clock"><b class="mine"></b><b class="theirs"></b><small>每 3 小时要更新一次心情</small></div></div>'
     + '<div class="who"><span class="them"></span><span class="me"></span></div><ol class="line"></ol>'
     + '<div class="foot"><button class="update" type="button">更新心情</button><p>每天 0 点（东京时间）自动清空 · 往左滑回到聊天</p></div>';
@@ -720,6 +722,9 @@ async function start(role, issue, token, encodedKey) {
     }
     moodLine.replaceChildren(...rows);
   }
+  // Swiping back and forth: one presence write once it settles, not one per swipe.
+  let asideTimer = 0;
+  const asideSoon = () => { clearTimeout(asideTimer); asideTimer = setTimeout(() => beat(false), 400); };
   function openMoods() {
     if (moodsOpen || locked) return;
     closeMenu();
@@ -735,7 +740,7 @@ async function start(role, issue, token, encodedKey) {
     moodLine.lastElementChild?.scrollIntoView({ block: 'nearest' });
     clearInterval(moodsTick);
     moodsTick = setInterval(paintMoods, 20_000); // the clocks count down while it's open
-    beat(false); // not reading the chat now
+    asideSoon(); // not reading the chat now
   }
   function closeMoods() {
     if (!moodsOpen) return;
@@ -748,10 +753,13 @@ async function start(role, issue, token, encodedKey) {
     $('header').inert = false;
     panel.inert = false;
     form.inert = moodDue();
-    beat(false);
+    asideSoon();
     markRead(); // back on the chat
   }
   moodsPage.querySelector('.back').addEventListener('click', closeMoods);
+  // New messages while the moods cover the chat: just how many, tap to go back.
+  moodsBadge = moodsPage.querySelector('.unread');
+  moodsBadge.addEventListener('click', closeMoods);
   moodsPage.querySelector('.update').addEventListener('click', () => openMood(moodsPage.querySelector('.update')));
 
   // The swipe: finger right on the chat opens it, finger left on the page closes it. The page follows the finger.
@@ -1500,8 +1508,10 @@ async function start(role, issue, token, encodedKey) {
       if (!onScreen(message)) continue;
       const head = comments.get(message.ids[0]);
       if (!head?.meta || head.meta.r) continue;
+      if (busyIds.has(head.id)) continue; // a reaction is being written to it: marked right after
       const stamp = Math.round(now());
       message.marking = true;
+      busyIds.add(head.id); // one write at a time per message, or the later one wipes the earlier
       const startedAt = Date.now();
       api('PATCH', `${base}/comments/${head.id}`, { body: bodyFor(head, { ...head.meta, r: stamp }) })
         .then(({ data }) => {
@@ -1512,18 +1522,30 @@ async function start(role, issue, token, encodedKey) {
           render();
         })
         .catch(() => {})
-        .finally(() => { message.marking = false; });
+        .finally(() => { message.marking = false; busyIds.delete(head.id); });
     }
+  }
+
+  // Wait for the other write to the same message (a read receipt, an earlier tap) to finish.
+  async function claim(id) {
+    for (let i = 0; busyIds.has(id); i++) {
+      if (i > 150) return false; // 30 s: give up rather than hang
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    busyIds.add(id);
+    return true;
   }
 
   async function react(message, emoji) {
     const headId = message.ids[0];
-    if (busyIds.has(headId)) return;
-    busyIds.add(headId);
+    if (!await claim(headId)) return;
     try {
       const { data: fresh } = await api('GET', `${base}/comments/${headId}`);
       const parsed = parseBody(fresh.body);
       if (!parsed) return;
+      // Never drop a read time: GitHub may still hand back the copy from before it was written.
+      const readAt = parsed.meta.r || (message.from === other && message.readAt) || 0;
+      if (readAt) parsed.meta.r = readAt;
       const current = parsed.meta.x ? await openReactions(parsed.meta.x) : {};
       const next = { ...current };
       if (next[role] === emoji) delete next[role];
@@ -1539,6 +1561,7 @@ async function start(role, issue, token, encodedKey) {
       showError('回应失败，请稍后再试');
     } finally {
       busyIds.delete(headId);
+      markRead(); // anything skipped while this was being written
     }
   }
 
@@ -1685,8 +1708,15 @@ async function start(role, issue, token, encodedKey) {
   // iPhone freezes the app as soon as it's left, so a message sent just before leaving can be cut short
   // (a picture is several comments): its pieces are kept here and finished on the next open.
   const readOutbox = () => { try { return JSON.parse(localStorage.getItem(outboxKey)) || {}; } catch { return {}; } };
+  let roomWarned = false;
   const writeOutbox = box => {
-    try { Object.keys(box).length ? localStorage.setItem(outboxKey, JSON.stringify(box)) : localStorage.removeItem(outboxKey); } catch {}
+    const save = b => Object.keys(b).length ? localStorage.setItem(outboxKey, JSON.stringify(b)) : localStorage.removeItem(outboxKey);
+    try { save(box); return; } catch {}
+    // Too big for this phone's storage (a few clips at once): keep the texts, which are small. Pictures and clips
+    // still finish while Tide stays open; only a resume after leaving is lost, so say so.
+    const small = Object.fromEntries(Object.entries(box).filter(([, x]) => (x.chunks || []).join('').length + (x.thumb || '').length < 20000));
+    try { save(small); } catch {}
+    if (!roomWarned) { roomWarned = true; showError('手机存储不够：图片和视频要等发完再离开 Tide，不然可能发不出去'); }
   };
   function saveOutbox(p) {
     const box = readOutbox();
@@ -2142,7 +2172,8 @@ async function start(role, issue, token, encodedKey) {
 
   // Each picture is its own record ('sticker:<id>'); a small index holds order, pins and last use,
   // so sending one sticker rewrites a few hundred bytes, not the whole collection.
-  const STICKER_INDEX = 'stickers:index';
+  // One collection per room and person: opening another link on this phone never mixes them (or backs them up there).
+  const STICKER_INDEX = `stickers:index:${repo}:${issue}:${role}`;
   const STICKER_GIF_MAX = 500 * 1024; // a GIF up to this size is kept as is, so it still moves
   const STICKER_BUDGET = 40 * 1024;    // one comment: a sticker goes out about as fast as a text
   let stickers = null; // [{ id, hash, type, w, h, pinned, used, added, data (ArrayBuffer, not in the index) }]
@@ -2152,10 +2183,24 @@ async function start(role, issue, token, encodedKey) {
   async function loadStickers() {
     if (stickers) return stickers;
     let index = await cacheGet(STICKER_INDEX).catch(() => null);
-    if (!Array.isArray(index)) index = await migrateStickers();
+    if (!Array.isArray(index)) index = await adoptStickers();
     const loaded = await Promise.all(index.map(async s => ({ ...s, data: await cacheGet('sticker:' + s.id).catch(() => null) })));
     stickers = loaded.filter(s => s.data && s.type);
     return stickers;
+  }
+  // Until v88 one collection served every link opened on this phone ('stickers:index'). The first one opened
+  // after the update takes it over, minus what is plainly backed up as the other person's.
+  async function adoptStickers() {
+    const shared = await cacheGet('stickers:index').catch(() => null);
+    if (!Array.isArray(shared)) return migrateStickers();
+    const theirs = Number(stickerIssues[other]) || -1;
+    const index = shared.filter(s => !(s.cloud && s.cloudIssue === theirs));
+    await cacheSet(STICKER_INDEX, index);
+    const gone = await cacheGet('stickers:gone').catch(() => null);
+    if (Array.isArray(gone) && gone.length) await cacheSet(STICKER_GONE, gone).catch(() => {});
+    cacheDelete('stickers:index').catch(() => {});
+    cacheDelete('stickers:gone').catch(() => {});
+    return index;
   }
   // v47–v48 kept every picture in one record ('stickers:v1').
   async function migrateStickers() {
@@ -2178,7 +2223,7 @@ async function start(role, issue, token, encodedKey) {
   // cleanup and notify workflows (which only look at "pc1 " comments) leave it alone.
   // A sticker's cloud ids are kept in the index (s.cloud); only stickers this device doesn't have yet are downloaded.
   const STICKER_MARK = 'pc1s ';
-  const STICKER_GONE = 'stickers:gone'; // cloud comments of stickers deleted here, still to remove (offline at the time)
+  const STICKER_GONE = `stickers:gone:${repo}:${issue}:${role}`; // cloud comments of stickers deleted here, still to remove (offline at the time)
   let stickerSyncing = null, stickerSyncedAt = 0;
   const stickerLabel = () => 'pc1s|' + role;
   const parseStickerBody = body => {
@@ -2890,6 +2935,11 @@ async function start(role, issue, token, encodedKey) {
     if (leaving) return; // signing out: the chat stays off the screen
     const all = [...messages.values(), ...pending.values()].sort((x, y) => x.sentAt - y.sentAt);
     const unread = all.filter(m => m.from === other && !m.readAt).length;
+    if (moodsBadge) {
+      moodsBadge.hidden = !unread;
+      moodsBadge.textContent = `💬 ${unread}`;
+      moodsBadge.setAttribute('aria-label', `${unread} 条新消息，回到聊天`);
+    }
     document.title = unread && !focused() ? `(${unread}) ${APP_TITLE}` : APP_TITLE;
     setTabDot(Boolean(unread) && !focused());
     updateVeil();
