@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=91';
+} from './common.js?v=92';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -93,6 +93,14 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 92, date: '12月24日', items: [
+    '修复：连着发消息时，图片、表情和视频的通知经常丢，对方收不到提醒',
+    '修复：最早的一条消息到时间消失时，整个聊天列表会闪一下重新滑进来。现在只有那一条不见，正在看的位置也不会跳',
+    '修复：右滑打开心情页时碰到第二根手指，页面会卡在一半',
+    '修复：Tide 在后台放久了，回来后表情可能读不出来、存不进去',
+    '网络不好没发出去的消息，回到 Tide 或网络恢复时会自动再发一次',
+    '长按图片的「保存到表情」会加密备份，换手机也在（说明文字之前写错了）',
+  ] },
   { v: 91, date: '12月9日', items: ['离开期间收到的消息上面会出现一条“以下是新消息”', '发送图片和视频时显示真实进度（百分比）', '撤回自己的文字后，原文会回到输入框，改一下就能重发', '往上翻时来新消息，按钮会写“3 条新消息 ↓”', '没发出去的草稿关掉 App 也会保留（只存在这台手机上）', '连续聊天天数变成月相：🌑 新月 → 🌒 → 🌓 上弦 → 🌔 → 🌕 满月（30 天），100 天是金色满月'] },
   { v: 90, date: '12月9日', items: ['修好：打开 App 时顶部（头像、心情、在线状态）偶尔被推出屏幕、要重新打开才回来。现在每次回到 App、收起键盘时都会重新对准屏幕'] },
   { v: 89, date: '12月9日', items: ['修好：刚打开聊天时马上点回应，偶尔会把“已读”冲掉（对方看到未读，消息也晚删）', '手机存储不够时先保住文字消息，并提醒图片和视频要等发完再离开', '“今天的心情”关闭时也会滑回去，不再突然消失；有新消息时右上角显示 💬 数字，点一下回到聊天', '表情收藏只属于自己这个聊天和身份：这台手机打开别的链接时不会混进去', '在心情页和聊天之间来回滑时，在线状态只更新一次'] },
@@ -801,7 +809,7 @@ async function start(role, issue, token, encodedKey) {
     const width = () => moodsPage.offsetWidth || 1;
     document.addEventListener('touchstart', event => {
       mode = '';
-      drag = false;
+      if (drag) { drag = false; moodsPage.classList.remove('drag'); moodsPage.style.transform = ''; } // a second finger: put the page back
       if (event.touches.length !== 1 || locked || menu || $('#viewer') || $('#preview') || $('#changes')) return;
       const target = event.target;
       if (moodsOpen ? !moodsPage.contains(target) : !(panel.contains(target) || target === moodGate || moodGate.contains(target))) return;
@@ -1727,8 +1735,19 @@ async function start(role, issue, token, encodedKey) {
         p.retryTimer = setTimeout(() => deliver(p), [2000, 5000, 10000][p.tries - 1]);
       } else {
         p.state = 'failed';
+        p.refused = error.status === 401 || error.status === 422;
         render();
       }
+    }
+  }
+
+  // Back in the app, or the network is back: what failed for lack of network goes out again by itself
+  // (the next open would do the same). Not the ones GitHub refused, nor any older than an hour.
+  function resendFailed() {
+    for (const p of pending.values()) {
+      if (p.state !== 'failed' || p.late || p.refused || now() - p.sentAt > HOUR) continue;
+      p.tries = 0;
+      deliver(p);
     }
   }
 
@@ -1913,7 +1932,7 @@ async function start(role, issue, token, encodedKey) {
     // On a computer, Enter sends the picture (Esc cancels, as everywhere).
     const onKey = event => {
       if (!sheet.isConnected) return document.removeEventListener('keydown', onKey, true);
-      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.shiftKey) return;
+      if (locked || event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.shiftKey) return;
       if (event.target instanceof HTMLButtonElement) return; // a focused button (取消, 镜像…) does its own thing
       event.preventDefault();
       event.stopPropagation();
@@ -2089,7 +2108,7 @@ async function start(role, issue, token, encodedKey) {
     updateVeil();
     const onKey = event => {
       if (!sheet.isConnected) return document.removeEventListener('keydown', onKey, true);
-      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.shiftKey) return;
+      if (locked || event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.shiftKey) return;
       if (event.target instanceof HTMLButtonElement) return;
       event.preventDefault();
       event.stopPropagation();
@@ -2222,7 +2241,7 @@ async function start(role, issue, token, encodedKey) {
     return job;
   }
 
-  // ---------- stickers (saved on this device only) ----------
+  // ---------- stickers ----------
   // Kept in this phone's IndexedDB; a sent sticker travels inside the normal encrypted message,
   // so the other side needs nothing installed, and nothing is left behind when the chat expires.
 
@@ -2238,16 +2257,17 @@ async function start(role, issue, token, encodedKey) {
 
   async function loadStickers() {
     if (stickers) return stickers;
-    let index = await cacheGet(STICKER_INDEX).catch(() => null);
+    // A read that fails is not an empty collection: it throws, so the list is never overwritten with nothing.
+    let index = await cacheGet(STICKER_INDEX);
     if (!Array.isArray(index)) index = await adoptStickers();
-    const loaded = await Promise.all(index.map(async s => ({ ...s, data: await cacheGet('sticker:' + s.id).catch(() => null) })));
+    const loaded = await Promise.all(index.map(async s => ({ ...s, data: await cacheGet('sticker:' + s.id) })));
     stickers = loaded.filter(s => s.data && s.type);
     return stickers;
   }
   // Until v88 one collection served every link opened on this phone ('stickers:index'). The first one opened
   // after the update takes it over, minus what is plainly backed up as the other person's.
   async function adoptStickers() {
-    const shared = await cacheGet('stickers:index').catch(() => null);
+    const shared = await cacheGet('stickers:index');
     if (!Array.isArray(shared)) return migrateStickers();
     const theirs = Number(stickerIssues[other]) || -1;
     const index = shared.filter(s => !(s.cloud && s.cloudIssue === theirs));
@@ -2260,7 +2280,7 @@ async function start(role, issue, token, encodedKey) {
   }
   // v47–v48 kept every picture in one record ('stickers:v1').
   async function migrateStickers() {
-    const old = await cacheGet('stickers:v1').catch(() => null);
+    const old = await cacheGet('stickers:v1');
     if (!Array.isArray(old) || !old.length) return [];
     const kept = old.filter(s => s?.data && s.type);
     for (const s of kept) await cacheSet('sticker:' + s.id, s.data);
@@ -2417,6 +2437,7 @@ async function start(role, issue, token, encodedKey) {
       for (const sticker of stickers.filter(s => !s.cloud && !arriving.has(s.id))) {
         try {
           const { ids, at } = await uploadSticker(sticker, number);
+          if (!stickers.includes(sticker)) { deleteCloud(ids).catch(() => {}); continue; } // deleted here while it was going up
           Object.assign(sticker, { cloud: ids, cloudAt: at, cloudIssue: number, cloudOk: true });
           changed = true;
         } catch { break; } // offline or limited: next time
@@ -2546,7 +2567,7 @@ async function start(role, issue, token, encodedKey) {
     const wasOpen = menu?.classList.contains('sticker-panel');
     closeMenu();
     stickersOpening = true;
-    try { await loadStickers(); } finally { stickersOpening = false; }
+    try { await loadStickers(); } catch { showError('表情没读出来，再点一次试试'); return; } finally { stickersOpening = false; }
     syncStickers(); // anything new from my other devices shows up in a moment
     const panelBox = document.createElement('div');
     panelBox.className = 'popover sticker-panel';
@@ -2641,7 +2662,7 @@ async function start(role, issue, token, encodedKey) {
     if (!stickers.length) {
       const hint = document.createElement('p');
       hint.className = 'note';
-      hint.textContent = '点 ＋ 从相册添加；或者在聊天里长按图片 → 保存到这台设备的表情。表情只存在这台手机里。';
+      hint.textContent = '点 ＋ 从相册添加；或者在聊天里长按图片 → 保存到表情。表情会加密备份，换手机也在。';
       body.append(hint);
     }
     panelBox.append(actions, body);
@@ -2773,6 +2794,14 @@ async function start(role, issue, token, encodedKey) {
     return view;
   }
 
+  // Make these the element's children, touching only what changed: what's gone leaves first. Otherwise one old
+  // message expiring at the top re-inserted every message below it, and the whole chat slid in again.
+  function placeChildren(parent, nodes) {
+    const keep = new Set(nodes);
+    for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+    nodes.forEach((node, index) => { if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null); });
+  }
+
   function updateView(view, m) {
     const sig = bubbleSignature(m);
     if (sig !== view.sig) {
@@ -2797,7 +2826,7 @@ async function start(role, issue, token, encodedKey) {
       if (view.who.textContent !== nameOf(other)) view.who.textContent = nameOf(other);
     }
     const parts = named ? [view.who, view.avatar, view.wrap, view.meta] : [view.avatar, view.wrap, view.meta];
-    if (parts.some((part, index) => view.li.children[index] !== part) || view.li.children.length !== parts.length) view.li.replaceChildren(...parts);
+    placeChildren(view.li, parts);
   }
 
   function buildBubble(view, m) {
@@ -3063,8 +3092,14 @@ async function start(role, issue, token, encodedKey) {
       nodes.push(view.li);
     });
     placeMoods(Infinity);
-    nodes.forEach((node, index) => { if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null); });
-    while (list.children.length > nodes.length) list.lastChild.remove();
+    // Reading further up while something above expires: the line being read stays where it is.
+    const staying = stick ? null : new Set(nodes);
+    const edge = stick ? 0 : panel.getBoundingClientRect().top;
+    const anchor = stick ? null : [...list.children].find(li => staying.has(li) && li.getBoundingClientRect().bottom > edge);
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    placeChildren(list, nodes);
+    const slid = anchor ? anchor.getBoundingClientRect().top - anchorTop : 0;
+    if (Math.abs(slid) > 1) panel.scrollTop += slid;
     const keep = new Set(all.map(m => m.key));
     for (const [viewKey, view] of views) {
       if (!keep.has(viewKey)) {
@@ -3210,7 +3245,7 @@ async function start(role, issue, token, encodedKey) {
       menu.append(menuItem('保存视频', () => { closeMenu(); saveImage(views.get(m.key)?.url); }));
     }
     if (m.payload.img && !clip && !m.payload.sticker && m.swapState !== 'locked') menu.append(menuItem('查看大图', () => { closeMenu(); openViewer(views.get(m.key)?.url); }));
-    if (m.payload.img && !clip && m.swapState !== 'locked') menu.append(menuItem('保存到这台设备的表情', () => { closeMenu(); addSticker(m.payload.img.blob); }));
+    if (m.payload.img && !clip && m.swapState !== 'locked') menu.append(menuItem('保存到表情', () => { closeMenu(); addSticker(m.payload.img.blob); }));
     if (m.payload.img && !clip && !m.payload.sticker && m.swapState !== 'locked') menu.append(menuItem('保存图片', () => { closeMenu(); saveImage(views.get(m.key)?.url); }));
     if (mine) {
       menu.append(menuItem(armed === m.key ? '确定撤回？再点一次' : '撤回', () => {
@@ -3604,7 +3639,7 @@ async function start(role, issue, token, encodedKey) {
       note.textContent = '保存中…';
       const previous = avatars[role];
       try {
-        await saveConfig({ avatars: { ...avatars, [role]: value } });
+        await saveConfig(config => ({ avatars: { ...config.avatars, [role]: value } }));
         // The one being replaced stays in the list too, even if it was uploaded before the list existed.
         if (previous?.startsWith('data:image/jpeg;base64,')) rememberAvatar(previous);
         rememberAvatar(value);
@@ -3828,6 +3863,9 @@ async function start(role, issue, token, encodedKey) {
     locked = true;
     closeMenu();
     $('#viewer')?.remove();
+    // A clip left playing full screen would sit on top of the password.
+    if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
+    for (const video of document.querySelectorAll('#messages video')) if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
     draft.blur();
     showPad('输入密码', async entry => {
       if (await hashPin(entry, fromBase64(pin.s)) !== pin.h) {
@@ -3984,6 +4022,7 @@ async function start(role, issue, token, encodedKey) {
     if (document.visibilityState === 'visible') {
       beat(hiddenSince && Date.now() - hiddenSince >= NEW_OPEN_AFTER);
       refreshPush();
+      resendFailed();
       if (hiddenSince) { newAfter = Number(localStorage.getItem(leftKey)) || newAfter; returnedAt = Date.now(); render(); }
       hiddenSince = 0;
     } else {
@@ -3995,7 +4034,7 @@ async function start(role, issue, token, encodedKey) {
   });
   setInterval(() => { if (document.visibilityState === 'visible') beat(false); }, BEAT);
   window.addEventListener('pagehide', () => { leaveNow(); noteLeft(); saveDraft(); }); // closed or swiped away
-  window.addEventListener('online', () => { failures = 0; poll(); }); // network back: catch up at once
+  window.addEventListener('online', () => { failures = 0; poll(); resendFailed(); }); // network back: catch up at once
   document.addEventListener('pointerdown', look, true);
   document.addEventListener('keydown', look, true);
   veil.addEventListener('pointerdown', () => { window.focus(); attention = true; onAttention(); });

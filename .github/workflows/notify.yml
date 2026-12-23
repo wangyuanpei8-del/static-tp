@@ -9,8 +9,10 @@ on:
 permissions:
   issues: read
 
+# Messages sent close together share one push. Everything that isn't pushed (the later pieces of a picture, a presence
+# line) stays out of that queue: GitHub keeps one waiting run per group, so those pieces used to cancel the picture's own push.
 concurrency:
-  group: notify-${{ github.event.issue.number }}
+  group: notify-${{ github.event.issue.number }}-${{ startsWith(github.event.comment.body, 'pc1 ') && (!contains(github.event.comment.body, '"i":') || contains(github.event.comment.body, '"i":0,')) && 'push' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
