@@ -207,21 +207,39 @@ export function expiresAt(comment, meta) {
 
 let dbPromise;
 function db() {
-  dbPromise ||= new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  const opening = dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open('notes', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('kv');
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      // iPhone drops the connection of an app left in the background: open a new one next time.
+      request.result.onclose = () => { if (dbPromise === opening) dbPromise = null; };
+      resolve(request.result);
+    };
     request.onerror = () => reject(request.error);
   });
-  return dbPromise;
+  return opening;
 }
 
-function kv(mode, action) {
-  return db().then(database => new Promise((resolve, reject) => {
-    const request = action(database.transaction('kv', mode).objectStore('kv'));
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  }));
+// Done only once the phone has really kept it (the transaction completed), not when the request was accepted.
+const runKv = (database, mode, action) => new Promise((resolve, reject) => {
+  const transaction = database.transaction('kv', mode);
+  const request = action(transaction.objectStore('kv'));
+  transaction.oncomplete = () => resolve(request.result);
+  transaction.onabort = transaction.onerror = () => reject(transaction.error || request.error || new Error('storage'));
+});
+
+async function kv(mode, action) {
+  const opening = db();
+  try {
+    return await runKv(await opening, mode, action);
+  } catch (error) {
+    if (error?.name === 'QuotaExceededError') throw error; // full: a new connection won't help
+    // A dead connection fails everything until the page is reloaded: once more on a fresh one.
+    if (dbPromise === opening) dbPromise = null;
+    opening.then(old => old.close(), () => {});
+    return runKv(await db(), mode, action);
+  }
 }
 
 export const cacheGet = key => kv('readonly', store => store.get(key));

@@ -5,7 +5,8 @@ name: cleanup
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # Not on the hour or a round quarter: GitHub drops many scheduled runs then.
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:
