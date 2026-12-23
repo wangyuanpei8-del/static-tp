@@ -2,7 +2,7 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=92';
+} from './common.js?v=93';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -93,6 +93,10 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 93, date: '12月24日', items: [
+    '消息下面的小字更安静：平时只有时间、已读和小圆环，最后 1 小时才写出还剩多久。点一下消息能看完整的（图片点它下面那行小字）',
+    '图片和视频去掉外面那圈气泡底色，只留一条细细的纸边，像照片放在纸上',
+  ] },
   { v: 92, date: '12月24日', items: [
     '修复：连着发消息时，图片、表情和视频的通知经常丢，对方收不到提醒',
     '修复：最早的一条消息到时间消失时，整个聊天列表会闪一下重新滑进来。现在只有那一条不见，正在看的位置也不会跳',
@@ -3006,7 +3010,8 @@ async function start(role, issue, token, encodedKey) {
     } else {
       if (mine) add(m.readAt ? '已读' : '未读', m.readAt ? 'read' : '');
       meta.append(ring(m));
-      add(remaining(m.expiresAt));
+      // The ring says how much is left; the words show in the last hour, or when the message is tapped.
+      add(remaining(m.expiresAt), m.expiresAt - now() < HOUR ? 'when soon' : 'when');
     }
     return meta;
   }
@@ -3268,7 +3273,7 @@ async function start(role, issue, token, encodedKey) {
     let startY = 0;
 
     li.addEventListener('click', event => {
-      if (li.classList.contains('grouped') && !event.target.closest('img, .quote, button')) li.classList.toggle('peek');
+      if (!event.target.closest('img, .quote, button')) li.classList.toggle('peek'); // the whole small line under it
     });
     li.addEventListener('contextmenu', event => {
       event.preventDefault();

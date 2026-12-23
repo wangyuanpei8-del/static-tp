@@ -504,3 +504,15 @@ body.moods-open #jump { display: none; }
 #messages > li.new-line::before, #messages > li.new-line::after { content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .meta .progress { font-variant-numeric: tabular-nums; }
 #moods .stats .streak.golden b { color: #d9a441; }
+
+/* ---------- v93 ---------- */
+/* The small line stays quiet: time, read and the ring. How long is left shows in the last hour, or on a tap. */
+.msg:not(.peek) > .meta .when:not(.soon) { display: none; }
+/* Photos and clips lie on the paper with a thin edge, no bubble around them. The edge is a shadow: it takes
+   no room, so the blurred copy and the real picture keep the same size. */
+:root { --photo-edge: #3d3934; }
+:root[data-theme="light"] { --photo-edge: #fffefb; --photo-line: 0 0 0 3px #d9d1c3; }
+#messages .msg .bubble.has-image { background: none; border: 0; padding: 0; margin: 3px; color: var(--text); } /* margin: the edge lines up with the other bubbles */
+.bubble.locked .unlock { padding-inline: .3rem; }
+.bubble.has-image > img, .bubble.video .clip, .bubble.thumb, .bubble.locked { border-radius: .85rem; box-shadow: 0 0 0 2px var(--photo-edge), var(--photo-line, 0 0 #0000); }
+.bubble.thumb > img, .bubble.locked > img { box-shadow: none; }
