@@ -2,8 +2,8 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=95';
-import { giftBubble, openGift } from './gift.js?v=95';
+} from './common.js?v=96';
+import { giftBubble, openGift } from './gift.js?v=96';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -62,6 +62,7 @@ if (window.visualViewport) {
 
 const MINUTE = 60 * 1000;
 const POLL_ACTIVE = 1000; // someone wrote in the last minute
+const POLL_GAP = 200;     // at least this long between an answer and the next request
 const POLL_FOCUSED = 2000;
 const POLL_VISIBLE = 4000;
 const POLL_HIDDEN = 30000;
@@ -94,6 +95,15 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 96, date: '12月25日', items: [
+    '切回 Tide 时马上收到新消息，不再偶尔卡上几秒',
+    '图片和视频不会被反复下载，网络慢时收发更快、更省流量',
+    '发完消息后更快收到回复；网络慢时也不容易漏看或晚看到消息',
+    '图片、视频处理更快；一次看到很多条未读时更顺',
+    '修复：同一秒发的消息两边顺序可能不同，刚撤回的消息偶尔会闪回来',
+    '修复：看更新公告时，后面的新消息会被提前算成已读',
+    '电脑上一次粘贴多张图，会按选的顺序发出去',
+  ] },
   { v: 95, date: '12月25日', items: [
     '消息到时间消失或被撤回时，会轻轻淡出，不再突然不见',
     '修复：网络不好时，对方明明收到了，这边却显示「发送失败」',
@@ -358,6 +368,7 @@ async function start(role, issue, token, encodedKey) {
   const payloadCache = new Map();
   const reactionCache = new Map();
   const deleting = new Set();
+  const gone = new Set(); // comments deleted from here: an answer already on its way must not bring them back
   const busyIds = new Set();
 
   let names = { a: '', b: '' };
@@ -370,7 +381,7 @@ async function start(role, issue, token, encodedKey) {
   let issueEtag = null;
   let commentCount = -1;
   let sinceState = { url: '', etag: null };
-  let maxUpdated = null;
+  let cursor = ''; // everything changed before this moment (server time) has been seen: polls ask from here on
   let needFull = true;
   let lastHeal = 0;
   let clockOffset = 0;
@@ -399,7 +410,7 @@ async function start(role, issue, token, encodedKey) {
   let moodsOpen = false; // the day's moods page covers the chat
   let moodsBadge = null;  // its "new messages" button, once the page exists
   const presenceCache = new Map();
-  let beating = false, beatAgain = false;
+  let beating = false, beatAgain = false, beatControl = null;
   let hiddenSince = document.visibilityState === 'visible' ? 0 : 1;
   const cacheKey = `room:${repo}:${issue}`;
   // Per role: the same browser may open both links, and a message only decrypts as its sender.
@@ -890,11 +901,13 @@ async function start(role, issue, token, encodedKey) {
   }
 
   async function openPresence(c) {
-    const cacheId = c.id + ':' + c.raw.updated_at;
-    if (!presenceCache.has(cacheId)) {
-      presenceCache.set(cacheId, decryptJson(key, 'pc1p|' + c.presence.f, c.presence.cipher).catch(() => null));
+    // Compared by content: two changes within one second carry the same time.
+    let known = presenceCache.get(c.id);
+    if (known?.cipher !== c.presence.cipher) {
+      known = { cipher: c.presence.cipher, data: decryptJson(key, 'pc1p|' + c.presence.f, c.presence.cipher).catch(() => null) };
+      presenceCache.set(c.id, known);
     }
-    return presenceCache.get(cacheId);
+    return known.data;
   }
 
   // fromServer: false when reading this device's cache, which can be days old. Its copy of my open
@@ -953,6 +966,7 @@ async function start(role, issue, token, encodedKey) {
     if (rateUntil > Date.now()) return; // GitHub asked us to wait
     if (beating) { beatAgain = true; return; }
     beating = true;
+    beatControl = new AbortController();
     try {
       const t = now();
       myOpens = myOpens.filter(x => t - x < 48 * HOUR).slice(-100);
@@ -973,7 +987,7 @@ async function start(role, issue, token, encodedKey) {
       let data = null;
       if (myPresence) {
         try {
-          ({ data } = await api('PATCH', `${base}/comments/${myPresence}`, { body }));
+          ({ data } = await api('PATCH', `${base}/comments/${myPresence}`, { body }, {}, 15000, false, null, beatControl.signal));
         } catch (error) {
           if (error.status !== 404) throw error;
           comments.delete(myPresence);
@@ -996,7 +1010,15 @@ async function start(role, issue, token, encodedKey) {
 
   // ---------- GitHub sync ----------
 
-  function store(raw) {
+  // asked: when the request that brought it left (this device's clock). Answers can overtake each other, so
+  // an older copy never replaces a newer one. Returns true if something changed, 'old' if the copy was turned down.
+  function store(raw, asked = Date.now()) {
+    if (gone.has(raw.id)) return false;
+    const known = comments.get(raw.id);
+    const same = known && known.raw.updated_at === raw.updated_at && known.raw.body === raw.body;
+    if (same) { known.checked = Math.max(known.checked, asked); return false; }
+    // Times are whole seconds: two versions from the same second are told apart by who asked last.
+    if (known && (known.raw.updated_at > raw.updated_at || known.raw.updated_at === raw.updated_at && asked < known.got)) return 'old';
     const parsed = parseBody(raw.body);
     comments.set(raw.id, {
       id: raw.id,
@@ -1006,62 +1028,135 @@ async function start(role, issue, token, encodedKey) {
       created: Date.parse(raw.created_at),
       updated: Date.parse(raw.updated_at),
       raw,
+      got: Date.now(), // when this version got here
+      checked: asked,  // when it was last asked for
     });
-    if (!maxUpdated || raw.updated_at > maxUpdated) maxUpdated = raw.updated_at;
+    return true;
   }
 
-  async function fetchFull() {
+  const newestOf = list => list.reduce((newest, raw) => (raw.updated_at > newest ? raw.updated_at : newest), '');
+  const shiftTime = (iso, ms) => new Date(Date.parse(iso) + ms).toISOString().replace(/\.\d+Z$/, 'Z');
+
+  async function fetchFull(signal) {
     const asked = new Map([...comments].map(([id, c]) => [id, c.raw.updated_at])); // see reconcile()
+    const began = Date.now();
     const all = [];
+    let from = '';
     for (let page = 1; ; page++) {
-      const { data } = await api('GET', `${base}/${issue}/comments?per_page=100&page=${page}`, null, {}, 60000); // images make this big: give slow links time
+      const { data } = await api('GET', `${base}/${issue}/comments?per_page=100&page=${page}`, null, {}, 60000, false, null, signal); // images make this big: give slow links time
       all.push(...data);
+      if (page === 1 && data.length) from = shiftTime(newestOf(data), -SETTLE); // later pages take time: what changed meanwhile is asked for again
       if (data.length < 100) break;
     }
     const listed = new Set(all.map(raw => raw.id));
     for (const [id, updated] of asked) if (!listed.has(id) && comments.get(id)?.raw.updated_at === updated) comments.delete(id);
-    for (const raw of all) if (!(comments.get(raw.id)?.raw.updated_at > raw.updated_at)) store(raw);
+    for (const raw of all) store(raw, began);
+    if (from > cursor) cursor = from;
     sinceState = { url: '', etag: null };
   }
 
-  // Only comments created or edited since the newest one we have. 304s are free.
+  // Only comments created or edited since the cursor. 304s are free.
   // New and changed comments, a few at a time: a text never waits behind a big picture that came after it,
   // and each page is shown as soon as it arrives.
+  // The cursor moves past a comment once a request that left SETTLE ms after it got here has been answered (GitHub
+  // may show changes slightly out of order). Only complete answers move it, never my own writes: those can be
+  // newer than something of theirs we haven't seen.
   const SINCE_PAGE = 8;
-  async function fetchSince() {
-    if (!maxUpdated) return false;
-    const before = maxUpdated;
-    const since = new Date(Date.parse(maxUpdated) - 3000).toISOString().replace(/\.\d+Z$/, 'Z');
-    let changed = false;
+  const SETTLE = 3000;
+  const SAME_SECOND = 1500; // a copy asked for this long after a version arrived is that second's last word
+  const HEAVY = 20000;      // characters: more than this already here in the asked range = ask for the ids first
+  function moveCursor(began, heavy = false) {
+    let open = '~', done = '';
+    for (const c of comments.values()) {
+      const at = c.raw.updated_at;
+      if (at >= cursor && began - c.got < SETTLE && at < open) open = at;
+    }
+    for (const c of comments.values()) {
+      const at = c.raw.updated_at;
+      if (at >= cursor && at < open && at > done) done = at;
+    }
+    if (!done) return;
+    cursor = shiftTime(done, 1000);
+    if (heavy) saveCache(); // so the next open doesn't start with it either
+  }
+
+  async function fetchSince(signal) {
+    if (!cursor) { needFull = comments.size > 0; return false; } // the room was empty when we looked
+    const began = Date.now();
+    const recent = [...comments.values()].filter(c => c.raw.updated_at >= cursor);
+    // A picture just arrived (or just went up from here): asking the usual way would download it all over again
+    // with every change around it. A list of ids and times is a few KB; then only what changed is fetched.
+    if (recent.reduce((sum, c) => sum + c.raw.body.length, 0) > HEAVY && Date.now() > idsFailedUntil) {
+      try {
+        const server = await commentIds(issue, 8000, signal);
+        const changed = await fetchThese([...server].filter(([id, updated]) => {
+          if (gone.has(id)) return false;
+          const c = comments.get(id);
+          if (!c || c.raw.updated_at < updated) return true;
+          // Small ones can be written twice in a second (read, then ❤️): looked at once more. Big pieces never change.
+          return updated >= cursor && c.raw.body.length < 5000 && c.checked < c.got + SAME_SECOND && Date.now() >= c.got + SAME_SECOND;
+        }).map(([id]) => id), 8000, signal, true);
+        moveCursor(began, true);
+        return changed;
+      } catch (error) {
+        if (!error.status && !['graphql', 'too many'].includes(error.message)) throw error; // no network, or dropped on purpose
+        if (error.message !== 'too many') idsFailedUntil = Date.now() + 10 * MINUTE; // not available: the usual way
+      }
+    }
+    let changed = false, turnedDown = false;
+    const asking = cursor;
     for (let page = 1; ; page++) {
-      const url = `${base}/${issue}/comments?per_page=${SINCE_PAGE}&page=${page}&since=${since}`;
+      const url = `${base}/${issue}/comments?per_page=${SINCE_PAGE}&page=${page}&since=${asking}`;
       const headers = page === 1 && sinceState.url === url && sinceState.etag ? { 'If-None-Match': sinceState.etag } : {};
+      const asked = Date.now();
       let result;
       try {
-        result = await api('GET', url, null, headers, 8000); // gives up only when nothing arrives for 8 s
+        result = await api('GET', url, null, headers, 8000, false, null, signal); // gives up only when nothing arrives for 8 s
       } catch (error) {
         if (page === 1) throw error;
-        maxUpdated = before; // ask again from the same point next round; what arrived is kept
-        return changed;
+        return changed; // the cursor stays: asked again from the same point next round; what arrived is kept
       }
       if (page === 1) {
         if (result.status === 304) {
-          if (!sinceState.full) return changed;
+          if (!sinceState.full) { moveCursor(began); return changed; }
           continue; // first page unchanged but full: newer comments would be on the next page
         }
         sinceState = { url, etag: result.headers.get('ETag'), full: result.data.length >= SINCE_PAGE };
       }
       let fresh = false;
       for (const raw of result.data) {
-        const known = comments.get(raw.id);
-        if (!known || known.raw.updated_at !== raw.updated_at || known.raw.body !== raw.body) fresh = true;
-        store(raw);
+        const stored = store(raw, asked);
+        if (stored === 'old') turnedDown = true;
+        else if (stored) fresh = true;
       }
+      if (turnedDown) sinceState.etag = null; // don't settle for "unchanged" next time
       changed ||= fresh;
-      if (result.data.length < SINCE_PAGE) return changed;
+      if (result.data.length < SINCE_PAGE) { if (!turnedDown) moveCursor(began); return changed; }
       if (page * SINCE_PAGE >= 100) { needFull = true; return changed; }
-      if (fresh) { await rebuild(); render(); markRead(); } // show this page while the next one loads
+      if (fresh) await showNow(); // show this page while the next one loads
     }
+  }
+  let idsFailedUntil = 0;
+
+  // On screen now, without waiting for the rest of the round.
+  async function showNow() { await rebuild(); render(); markRead(); }
+
+  // These comments, all at once. show: each one appears as it lands, so a text never waits for a picture beside it.
+  async function fetchThese(ids, timeout, signal, show = false) {
+    if (ids.length > 40) throw new Error('too many');
+    let changed = false;
+    await Promise.all(ids.map(async id => {
+      const asked = Date.now();
+      try {
+        const { data } = await api('GET', `${base}/comments/${id}`, null, {}, timeout, false, null, signal);
+        if (store(data, asked) !== true) return;
+        changed = true;
+        if (show && ids.length > 1) await showNow();
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+    }));
+    return changed;
   }
 
   // The issue itself: comment count (to notice deletions) and the encrypted nicknames.
@@ -1249,17 +1344,17 @@ async function start(role, issue, token, encodedKey) {
   }
   const saveNames = next => saveConfig({ names: next });
 
-  async function sync() {
+  async function sync(signal) {
     let changed = false;
     if (needFull && !catching) { // (the catch-up may already be fetching everything)
-      await fetchFull();
+      await fetchFull(signal);
       await fetchIssue();
       needFull = false;
       changed = true;
     } else {
       // Only the new-messages request is on the path to the screen; the room check runs beside it.
       checkRoom();
-      changed = await fetchSince();
+      changed = await fetchSince(signal);
     }
     if (changed || firstLoad || !myOpensLoaded) {
       if (changed || firstLoad) await rebuild();
@@ -1305,18 +1400,18 @@ async function start(role, issue, token, encodedKey) {
   // Ask GraphQL for just the ids (a few KB) instead of downloading every message again (MBs with images),
   // then fetch only the comments we don't have.
   // Every comment id on an issue with its last change time: a few KB, no message bodies.
-  async function commentIds(number) {
+  async function commentIds(number, timeout = 30000, signal = null) {
     const [owner, name] = repo.split('/');
     const query = 'query($o:String!,$n:String!,$i:Int!,$c:String){repository(owner:$o,name:$n){issue(number:$i){comments(first:100,after:$c){pageInfo{hasNextPage endCursor}nodes{databaseId updatedAt}}}}}';
     const server = new Map();
-    let cursor = null;
+    let after = null;
     for (;;) {
-      const { data } = await api('POST', '/graphql', { query, variables: { o: owner, n: name, i: Number(number), c: cursor } }, {}, 30000);
+      const { data } = await api('POST', '/graphql', { query, variables: { o: owner, n: name, i: Number(number), c: after } }, {}, timeout, false, null, signal);
       const page = data?.data?.repository?.issue?.comments;
       if (!page) throw new Error('graphql');
       for (const node of page.nodes) server.set(node.databaseId, node.updatedAt);
       if (!page.pageInfo.hasNextPage) break;
-      cursor = page.pageInfo.endCursor;
+      after = page.pageInfo.endCursor;
     }
     return server;
   }
@@ -1328,10 +1423,7 @@ async function start(role, issue, token, encodedKey) {
     const server = await commentIds(issue);
     let changed = false;
     for (const [id, updated] of asked) if (!server.has(id) && comments.get(id)?.raw.updated_at === updated) { comments.delete(id); changed = true; }
-    const wanted = [...server].filter(([id, updated]) => comments.get(id)?.raw.updated_at !== updated).map(([id]) => id);
-    if (wanted.length > 40) throw new Error('too many');
-    const fetched = await Promise.all(wanted.map(id => api('GET', `${base}/comments/${id}`, null, {}, 30000).then(r => r.data, e => { if (e.status === 404) return null; throw e; })));
-    for (const raw of fetched) if (raw) { store(raw); changed = true; }
+    if (await fetchThese([...server].filter(([id, updated]) => !gone.has(id) && !(comments.get(id)?.raw.updated_at >= updated)).map(([id]) => id), 30000)) changed = true;
     if (changed) saveCache();
     return changed;
   }
@@ -1346,30 +1438,37 @@ async function start(role, issue, token, encodedKey) {
     const since = new Date(Math.min(...missing.map(m => m.sentAt)) - 10000).toISOString().replace(/\.\d+Z$/, 'Z');
     let changed = false;
     for (let page = 1; ; page++) {
+      const asked = Date.now();
       const { data } = await api('GET', `${base}/${issue}/comments?per_page=100&since=${since}&page=${page}`, null, {}, 60000);
-      for (const raw of data) {
-        if (comments.get(raw.id)?.raw.updated_at !== raw.updated_at) changed = true;
-        store(raw);
-      }
+      for (const raw of data) if (store(raw, asked) === true) changed = true;
       if (data.length < 100) break;
     }
     return changed;
   }
 
-  async function poll() {
+  // restart: drop the request under way and ask anew. A phone that froze the page leaves it dead, and waiting
+  // for it to time out would hold up everything that came in meanwhile.
+  let pollControl = null, pollAgain = false, pollBegan = 0;
+  async function poll(restart = false) {
     clearTimeout(pollTimer);
-    if (syncing) return;
+    if (syncing) {
+      if (restart) { pollAgain = true; pollControl.abort(); }
+      return;
+    }
     if (rateUntil > Date.now()) { schedule(); return; } // GitHub asked us to wait: coming back to the window doesn't skip that
     syncing = true;
+    pollAgain = false;
+    pollBegan = Date.now();
+    pollControl = new AbortController();
     try {
-      await sync();
+      await sync(pollControl.signal);
       if (!resumed) { resumed = true; resumeOutbox().catch(() => {}); }
       failures = 0;
       setStatus('', 'ok');
       if (sweep()) render();
       markRead();
     } catch (error) {
-      failures++;
+      if (!pollAgain) failures++; // dropped on purpose is no failure
       if (error.retryAfter) {
         rateUntil = Date.now() + Math.min(error.retryAfter, 60 * MINUTE);
         setStatus('GitHub 暂时限流，稍后自动恢复', 'warn');
@@ -1388,33 +1487,37 @@ async function start(role, issue, token, encodedKey) {
         form.hidden = true;
         return;
       }
-      setStatus(failures > 2 ? '连接中断，重试中' : '正在连接', 'warn');
+      if (!pollAgain) setStatus(failures > 2 ? '连接中断，重试中' : '正在连接', 'warn');
     } finally {
       syncing = false;
     }
+    if (pollAgain) return poll();
     schedule();
   }
 
   let rateUntil = 0; // GitHub asked us to wait until then
   function schedule() {
     clearTimeout(pollTimer);
-    if (rateUntil > Date.now()) { pollTimer = setTimeout(poll, rateUntil - Date.now() + 500); return; }
+    if (rateUntil > Date.now()) { pollTimer = setTimeout(() => poll(), rateUntil - Date.now() + 500); return; }
     const active = focused() && now() - lastActivity < MINUTE;
     const delay = active ? POLL_ACTIVE : focused() ? POLL_FOCUSED : document.visibilityState === 'visible' ? POLL_VISIBLE : POLL_HIDDEN;
     // After a failure, back off gently: while the page is open, never wait more than 5 s to try again.
     const cap = document.visibilityState === 'visible' ? 5000 : 60000;
-    pollTimer = setTimeout(poll, failures ? Math.min(Math.max(delay, 1000) * 2 ** (failures - 1), cap) : delay);
+    // Counted from when the last request left, so a slow link doesn't make the rounds longer still.
+    const wait = Math.max(delay - (Date.now() - pollBegan), POLL_GAP);
+    pollTimer = setTimeout(() => poll(), failures ? Math.min(Math.max(delay, 1000) * 2 ** (failures - 1), cap) : wait);
   }
 
   function deleteComment(id) {
     comments.delete(id);
+    gone.add(id);
     saveCache();
     if (commentCount > 0) commentCount--;
     issueEtag = null;
     if (deleting.has(id)) return Promise.resolve();
     deleting.add(id);
     return api('DELETE', `${base}/comments/${id}`)
-      .catch(error => { if (error.status !== 404) throw error; })
+      .catch(error => { if (error.status !== 404) { gone.delete(id); throw error; } }) // still there: it may show up again
       .finally(() => deleting.delete(id));
   }
 
@@ -1429,14 +1532,15 @@ async function start(role, issue, token, encodedKey) {
       const list = [...comments.values()].filter(c => c.meta || c.presence).map(({ raw }) => ({
         id: raw.id, body: raw.body, created_at: raw.created_at, updated_at: raw.updated_at,
       }));
-      cacheSet(cacheKey, { v: 1, comments: list, issueBody }).catch(() => {});
+      cacheSet(cacheKey, { v: 1, comments: list, issueBody, cursor }).catch(() => {});
     }, 400);
   }
 
   async function loadCache() {
     const cached = await cacheGet(cacheKey).catch(() => null);
     if (!cached || cached.v !== 1 || !Array.isArray(cached.comments)) return false;
-    for (const raw of cached.comments) store(raw);
+    for (const raw of cached.comments) store(raw, 0);
+    cursor = cached.cursor || (cached.comments.length ? shiftTime(newestOf(cached.comments), -SETTLE) : '');
     issueBody = cached.issueBody || '';
     await loadConfig();
     needFull = false;
@@ -1463,32 +1567,19 @@ async function start(role, issue, token, encodedKey) {
       groups.get(groupKey).push(c);
     }
 
-    const seen = new Set();
     for (const [groupKey, all] of groups) {
       // A retry after a timed-out upload can store the same piece twice: keep the first, drop the rest.
       all.sort((x, y) => (x.meta.i || 0) - (y.meta.i || 0) || x.id - y.id);
       const parts = all.filter((p, index) => !index || (p.meta.i || 0) !== (all[index - 1].meta.i || 0));
       for (const extra of all) if (!parts.includes(extra)) deleteComment(extra.id).catch(() => {});
-      const head = parts.find(p => !p.meta.i) || parts[0];
+      let head = parts.find(p => !p.meta.i) || parts[0];
       const total = head.meta.n || 1;
       const complete = parts.length === total && parts.every((p, index) => (p.meta.i || 0) === index);
-      const expires = expiresAt(head.raw, head.meta);
-      if (expires <= now()) {
+      if (expiresAt(head.raw, head.meta) <= now()) {
         parts.forEach(p => deleteComment(p.id).catch(() => {}));
         continue;
       }
-      seen.add(groupKey);
       const message = messages.get(groupKey) || { key: groupKey };
-      Object.assign(message, {
-        ids: parts.map(p => p.id),
-        from: head.meta.f,
-        sentAt: head.created,
-        readAt: head.meta.r || null,
-        expiresAt: expires,
-        complete,
-        stale: !complete && now() - head.created > 10 * MINUTE,
-        lastPieceAt: Math.max(...parts.map(part => part.created)),
-      });
       if (complete && !message.payload && !message.broken) {
         const cipher = parts.map(p => p.cipher).join('');
         const cacheKey = groupKey + ':' + cipher.length;
@@ -1498,13 +1589,27 @@ async function start(role, issue, token, encodedKey) {
         message.broken = !opened;
       }
       if (head.meta.t && !message.thumb) message.thumb = await decryptJson(key, 'pc1t', head.meta.t).catch(() => null);
-      message.reactions = head.meta.x ? await openReactions(head.meta.x) : {};
+      const reactions = head.meta.x ? await openReactions(head.meta.x) : {};
+      // Decrypting took a moment. Recalled meanwhile: it must not come back. Read or reacted to meanwhile: that counts.
+      const latest = comments.get(head.id);
+      if (!latest?.meta) continue;
+      message.reactions = latest.meta.x === head.meta.x ? reactions : latest.meta.x ? await openReactions(latest.meta.x) : {};
+      head = latest;
+      Object.assign(message, {
+        ids: parts.map(p => p.id),
+        from: head.meta.f,
+        sentAt: head.created,
+        readAt: head.meta.r || null,
+        expiresAt: expiresAt(head.raw, head.meta),
+        complete,
+        stale: !complete && now() - head.created > 10 * MINUTE,
+        lastPieceAt: Math.max(...parts.map(part => part.created)),
+      });
       messages.set(groupKey, message);
-
     }
-    // Gone for real: one handed over while this was still decrypting is on the server, just not in the list above.
+    // Gone for real: checked against what is here now, not the list from before the decrypting.
     const present = new Set([...comments.values()].filter(c => c.meta).map(c => c.meta.g ? 'g' + c.meta.g : 'c' + c.id));
-    for (const groupKey of [...messages.keys()]) if (!seen.has(groupKey) && !present.has(groupKey)) messages.delete(groupKey);
+    for (const groupKey of [...messages.keys()]) if (!present.has(groupKey)) messages.delete(groupKey);
     // Decrypted pictures leave memory with their message (recalled, expired).
     for (const cacheKey of payloadCache.keys()) if (!messages.has(cacheKey.slice(0, cacheKey.lastIndexOf(':')))) payloadCache.delete(cacheKey);
     for (const message of messages.values()) lastActivity = Math.max(lastActivity, message.sentAt || 0, message.readAt || 0);
@@ -1570,22 +1675,40 @@ async function start(role, issue, token, encodedKey) {
       const head = comments.get(message.ids[0]);
       if (!head?.meta || head.meta.r) continue;
       if (busyIds.has(head.id)) continue; // a reaction is being written to it: marked right after
-      const stamp = Math.round(now());
       message.marking = true;
+      toMark.push({ message, stamp: Math.round(now()) });
+    }
+    while (marking < READ_WRITES && toMark.length) { marking++; writeReads().finally(() => { marking--; }); }
+  }
+
+  // A few receipts at a time: coming back to a dozen unread messages must not fill the line at once.
+  const READ_WRITES = 4;
+  const toMark = [];
+  let marking = 0;
+  async function writeReads() {
+    for (let next; (next = toMark.shift());) {
+      const { message, stamp } = next;
+      const head = comments.get(message.ids[0]);
+      if (!head?.meta || head.meta.r || busyIds.has(head.id) || rateUntil > Date.now()) { message.marking = false; continue; } // looked at again next round
       busyIds.add(head.id); // one write at a time per message, or the later one wipes the earlier
       const startedAt = Date.now();
-      api('PATCH', `${base}/comments/${head.id}`, { body: bodyFor(head, { ...head.meta, r: stamp }) })
-        .then(({ data }) => {
-          learnClock(data.updated_at, startedAt);
-          store(data);
-          message.readAt = stamp;
-          message.expiresAt = stamp + READ_TTL;
-          render();
-        })
-        .catch(() => {})
-        .finally(() => { message.marking = false; busyIds.delete(head.id); });
+      try {
+        const { data } = await api('PATCH', `${base}/comments/${head.id}`, { body: bodyFor(head, { ...head.meta, r: stamp }) });
+        learnClock(data.updated_at, startedAt);
+        store(data);
+        message.readAt = stamp;
+        message.expiresAt = stamp + READ_TTL;
+        renderSoon();
+      } catch {} finally {
+        message.marking = false;
+        busyIds.delete(head.id);
+      }
     }
   }
+
+  // Several small changes in a row are drawn once.
+  let renderTimer = 0;
+  function renderSoon() { renderTimer ||= setTimeout(() => { renderTimer = 0; render(); }, 60); }
 
   // Wait for the other write to the same message (a read receipt, an earlier tap) to finish.
   async function claim(id) {
@@ -1675,6 +1798,7 @@ async function start(role, issue, token, encodedKey) {
     pinned = true; // sending follows the conversation down: one scroll, done by render
     render();
     deliver(p);
+    poll(); // the talk is on: look for an answer from now, not from whenever the next round was due
   }
 
   // Pieces of it that are already on the server (seen by the polling): never uploaded again.
@@ -1691,7 +1815,7 @@ async function start(role, issue, token, encodedKey) {
     pending.delete(p.key);
     dropOutbox(p.g);
     noteStreak(true);
-    for (const raw of p.posted) if (raw && !comments.has(raw.id)) store(raw); // (the one we have may already carry a read time)
+    for (const raw of p.posted) if (raw && !comments.has(raw.id)) store(raw, 0); // (the one we have may already carry a read time)
     commentCount = comments.size;
     issueEtag = null;
     const realKey = 'g' + p.g;
@@ -1767,6 +1891,7 @@ async function start(role, issue, token, encodedKey) {
           });
           learnClock(data.created_at, startedAt);
           p.posted[index] = data;
+          store(data); // so the polling doesn't download what just went up from here
           showShare(p);
         };
         // Big picture pieces share a few upload slots across all messages; text and the tiny thumbnail piece skip the line.
@@ -2030,6 +2155,11 @@ async function start(role, issue, token, encodedKey) {
     url = URL.createObjectURL(ready.blob);
     img.src = url;
     delete sheet.dataset.busy;
+  }
+
+  // Several at once: one after the other, so they arrive in the order picked and the memory holds one at a time.
+  async function sendImages(files) {
+    for (const file of files) await sendImage(file, files.length === 1);
   }
 
   async function queueImage(file, mirror) {
@@ -3177,7 +3307,8 @@ async function start(role, issue, token, encodedKey) {
 
   function render() {
     if (leaving) return; // signing out: the chat stays off the screen
-    const all = [...messages.values(), ...pending.values()].sort((x, y) => x.sentAt - y.sentAt);
+    // Times are whole seconds: within one, the server's order (its ids), so both phones show the same.
+    const all = [...messages.values(), ...pending.values()].sort((x, y) => x.sentAt - y.sentAt || (x.pending ? 1 : 0) - (y.pending ? 1 : 0) || (x.ids?.[0] || 0) - (y.ids?.[0] || 0));
     const unread = all.filter(m => m.from === other && !m.readAt).length;
     if (moodsBadge) {
       moodsBadge.hidden = !unread;
@@ -3291,9 +3422,8 @@ async function start(role, issue, token, encodedKey) {
     view.li.classList.add('flash');
   }
 
-  // A full-screen picture (viewer or the send preview) sits above the chat: it counts as something to hide.
-  // A full-screen picture, the send preview, or a video playing full screen (browser or iPhone player) covers the chat.
-  const fullScreenPicture = () => Boolean(document.getElementById('viewer') || document.getElementById('preview') || document.getElementById('gift') || document.fullscreenElement || document.webkitFullscreenElement
+  // A full-screen picture, the send preview, the update notes, or a video playing full screen (browser or iPhone player) covers the chat.
+  const fullScreenPicture = () => Boolean(document.getElementById('viewer') || document.getElementById('preview') || document.getElementById('gift') || document.getElementById('changes') || document.fullscreenElement || document.webkitFullscreenElement
     || [...document.querySelectorAll('#messages video')].some(v => v.webkitDisplayingFullscreen));
   function updateVeil() {
     veil.hidden = focused() || !(messages.size + pending.size || fullScreenPicture());
@@ -4088,7 +4218,7 @@ async function start(role, issue, token, encodedKey) {
       event.preventDefault();
       const clip = files.find(file => file.type.startsWith('video/'));
       if (clip) return sendImage(clip);
-      files.slice(0, 9).forEach(file => sendImage(file, files.length === 1));
+      sendImages(files.slice(0, 9));
     }
   });
 
@@ -4102,7 +4232,7 @@ async function start(role, issue, token, encodedKey) {
     const files = droppedImages(event);
     const clip = files.find(file => file.type.startsWith('video/'));
     if (clip) return sendImage(clip);
-    files.slice(0, 9).forEach(file => sendImage(file, files.length === 1));
+    sendImages(files.slice(0, 9));
   });
 
   form.addEventListener('submit', event => { event.preventDefault(); sendText(); });
@@ -4158,7 +4288,11 @@ async function start(role, issue, token, encodedKey) {
     if (attention && hiddenSince && Date.now() - hiddenSince >= LOCK_AFTER) lock();
     onAttention();
     if (document.visibilityState === 'visible') {
+      // A request sent before leaving is likely dead by now. (The very first load is long: only given up after a real absence.)
+      if (syncing && (pollBegan < hiddenSince || Date.now() - pollBegan > 1000) && (!needFull || Date.now() - hiddenSince > 5000)) poll(true);
+      const oldBeat = beating;
       beat(hiddenSince && Date.now() - hiddenSince >= NEW_OPEN_AFTER);
+      if (oldBeat) beatControl.abort(); // the same: the one just asked for goes out right after
       refreshPush();
       resendFailed();
       if (hiddenSince) { newAfter = Number(localStorage.getItem(leftKey)) || newAfter; returnedAt = Date.now(); render(); }
@@ -4172,7 +4306,7 @@ async function start(role, issue, token, encodedKey) {
   });
   setInterval(() => { if (document.visibilityState === 'visible') beat(false); }, BEAT);
   window.addEventListener('pagehide', () => { leaveNow(); noteLeft(); saveDraft(); }); // closed or swiped away
-  window.addEventListener('online', () => { failures = 0; poll(); resendFailed(); }); // network back: catch up at once
+  window.addEventListener('online', () => { failures = 0; poll(true); resendFailed(); }); // network back: catch up at once
   document.addEventListener('pointerdown', look, true);
   document.addEventListener('keydown', look, true);
   veil.addEventListener('pointerdown', () => { window.focus(); attention = true; onAttention(); });
@@ -4233,7 +4367,7 @@ async function start(role, issue, token, encodedKey) {
     const ok = document.createElement('button');
     ok.type = 'button';
     ok.textContent = '知道了';
-    const close = () => overlay.remove();
+    const close = () => { overlay.remove(); updateVeil(); markRead(); }; // the chat is in view again
     ok.addEventListener('click', close);
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     card.append(body, ok);
