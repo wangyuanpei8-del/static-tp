@@ -9,8 +9,20 @@ export const UNREAD_TTL = 24 * HOUR; // after sending, if never seen
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
-export const toBase64 = bytes => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''));
-export const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+// The browser's own (Safari 18.2+, Chrome 140+) when it's there; otherwise plain loops, which are ~10x faster
+// than going through Array.from (it shows with a clip on a phone).
+export const toBase64 = bytes => {
+  if (bytes.toBase64) return bytes.toBase64();
+  let binary = '';
+  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+  return btoa(binary);
+};
+export const fromBase64 = text => {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+  const binary = atob(text), bytes = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at++) bytes[at] = binary.charCodeAt(at);
+  return bytes;
+};
 export const toBase64Url = bytes => toBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 export const fromBase64Url = text => fromBase64(text.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - text.length % 4) % 4));
 
@@ -38,11 +50,15 @@ export function makeApi(token) {
   // timeout: how long the request may go without progress. A big answer on a slow link keeps
   // going while bytes arrive; only a stalled one is given up (then retried by the caller).
   // keepalive: the request still goes out when the page is being hidden or closed (iPhone freezes it right after).
+  // signal: lets the caller drop the request.
   // onSent(bytes): with it, the request goes through XMLHttpRequest, the only way a page can see how much of
   // a big upload is out (used for picture and clip pieces, to show real progress).
-  return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false, onSent = null) {
+  return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false, onSent = null, signal = null) {
     if (onSent) return sendWatched(method, path, body, headers, timeout, onSent);
     const controller = new AbortController();
+    const drop = () => controller.abort();
+    if (signal?.aborted) drop();
+    signal?.addEventListener('abort', drop);
     let timer = setTimeout(() => controller.abort(), timeout);
     const alive = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeout); };
     try {
@@ -89,6 +105,7 @@ export function makeApi(token) {
       return { status: response.status, headers: response.headers, data };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', drop);
     }
   };
 
