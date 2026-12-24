@@ -2,7 +2,8 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=93';
+} from './common.js?v=94';
+import { giftBubble, openGift } from './gift.js?v=94';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -93,6 +94,7 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 94, date: '12月24日', quiet: true, items: [] }, // nothing to announce: it would give a surprise away
   { v: 93, date: '12月24日', items: [
     '消息下面的小字更安静：平时只有时间、已读和小圆环，最后 1 小时才写出还剩多久。点一下消息能看完整的（图片点它下面那行小字）',
     '图片和视频去掉外面那圈气泡底色，只留一条细细的纸边，像照片放在纸上',
@@ -814,7 +816,7 @@ async function start(role, issue, token, encodedKey) {
     document.addEventListener('touchstart', event => {
       mode = '';
       if (drag) { drag = false; moodsPage.classList.remove('drag'); moodsPage.style.transform = ''; } // a second finger: put the page back
-      if (event.touches.length !== 1 || locked || menu || $('#viewer') || $('#preview') || $('#changes')) return;
+      if (event.touches.length !== 1 || locked || menu || $('#viewer') || $('#preview') || $('#changes') || $('#gift')) return;
       const target = event.target;
       if (moodsOpen ? !moodsPage.contains(target) : !(panel.contains(target) || target === moodGate || moodGate.contains(target))) return;
       if (target.closest?.('video, input, textarea')) return;
@@ -1504,6 +1506,7 @@ async function start(role, issue, token, encodedKey) {
       if (payload.img && typeof header.img.poster === 'string' && header.img.poster.startsWith('data:image/jpeg')) payload.img.poster = header.img.poster;
       if (payload.img && header.swap === 1) payload.swap = true;
       if (payload.img && header.sticker === 1) payload.sticker = true;
+      if (typeof header.gift === 'string' && header.gift) payload.gift = header.gift;
       return payload;
     } catch {
       return null;
@@ -1613,7 +1616,7 @@ async function start(role, issue, token, encodedKey) {
     messages.delete(message.key);
     render();
     // My own words come back into the box, to fix and send again (never over something being typed).
-    const words = message.from === role && message.payload && !message.payload.img ? message.payload.text : '';
+    const words = message.from === role && message.payload && !message.payload.img ? message.payload.gift ? '/圣诞 ' + message.payload.gift : message.payload.text : '';
     if (words && !draft.value.trim()) {
       draft.value = words;
       resize();
@@ -1633,6 +1636,7 @@ async function start(role, issue, token, encodedKey) {
 
   function snippetOf(message) {
     if (!message.payload) return '';
+    if (message.payload.gift) return '🎁 圣诞礼物';
     const text = message.payload.text.replace(/\s+/g, ' ').trim();
     return (message.payload.sticker ? '[表情] ' : isVideo(message.payload) ? '[视频] ' : message.payload.img ? '[图片] ' : '') + (text.length > 60 ? text.slice(0, 60) + '…' : text);
   }
@@ -1668,6 +1672,7 @@ async function start(role, issue, token, encodedKey) {
         if (p.payload.reply) header.reply = p.payload.reply;
         if (p.payload.swap) header.swap = 1;
         if (p.payload.sticker) header.sticker = 1;
+        if (p.payload.gift) header.gift = p.payload.gift;
         let data;
         if (p.payload.img) {
           header.img = { type: p.payload.img.blob.type, w: p.payload.img.w, h: p.payload.img.h };
@@ -1852,12 +1857,32 @@ async function start(role, issue, token, encodedKey) {
     try { draft.value.trim() ? localStorage.setItem(draftKey, draft.value) : localStorage.removeItem(draftKey); } catch {}
   }
 
+  // "/圣诞 " and a few words: they go out as a present to unwrap, previewed first.
+  const GIFT = /^\/圣诞(?:[\s：:，,]+([\s\S]*))?$/;
+  function showGift(words, from, at, onSend) {
+    closeMenu();
+    if (document.activeElement === draft) draft.blur();
+    openGift({ host: $('#app'), words, from: nameOf(from), date: dateFormat.format(at), onSend, onClose: markRead });
+  }
+  function sendGift(words) {
+    if (!words) { showError('“/圣诞”后面空一格，写上想说的话再发送'); return; }
+    showGift(words, role, now(), () => {
+      draft.value = '';
+      resize();
+      saveDraft();
+      // The text is only for a phone still on an older version, which can't show the present.
+      queue({ text: '🎁 给你的圣诞礼物（重新打开 Tide 就能拆）', gift: words, reply: takeReply() });
+    });
+  }
+
   function sendText() {
     const refocus = composing && document.activeElement === draft;
     if (refocus) { draft.blur(); composing = false; }
     const text = draft.value.trim();
     if (!text) { if (refocus) draft.focus({ preventScroll: true }); return; }
     showError('');
+    const gift = text.match(GIFT);
+    if (gift) { sendGift((gift[1] || '').trim()); return; }
     // The box empties first, so the next sentence can be typed at once; then only the new bubble is drawn.
     const reply = takeReply();
     draft.value = '';
@@ -2947,7 +2972,14 @@ async function start(role, issue, token, encodedKey) {
           bubble.append(note);
         }
       }
-      if (payload.text) {
+      if (payload.gift) {
+        giftBubble(bubble, m.from === role);
+        bubble.addEventListener('click', event => {
+          event.stopPropagation();
+          if (menu) return; // the long press that opened the menu
+          showGift(payload.gift, m.from, m.sentAt);
+        });
+      } else if (payload.text) {
         const text = document.createElement('div');
         text.className = 'text';
         text.textContent = payload.text;
@@ -3231,7 +3263,7 @@ async function start(role, issue, token, encodedKey) {
       menu.append(row);
     }
     menu.append(menuItem('回复', () => { closeMenu(); setReply(m); }));
-    if (m.payload.text) {
+    if (m.payload.text && !m.payload.gift) {
       menu.append(menuItem('复制', () => {
         closeMenu();
         navigator.clipboard?.writeText(m.payload.text).catch(() => showError('复制失败'));
@@ -3322,7 +3354,7 @@ async function start(role, issue, token, encodedKey) {
     if (!(event.key.length === 1 || event.key === 'Process') || event.key === ' ' && document.activeElement?.tagName === 'BUTTON') return;
     const at = document.activeElement;
     if (at === draft || at?.closest?.('input, textarea, select, [contenteditable]')) return;
-    if ($('#viewer') || $('#preview') || form.hidden || moodsOpen || (menu && !menu.classList.contains('sticker-panel'))) return;
+    if ($('#viewer') || $('#preview') || $('#gift') || form.hidden || moodsOpen || (menu && !menu.classList.contains('sticker-panel'))) return;
     draft.focus({ preventScroll: true }); // the key then lands in the box
   });
   panel.addEventListener('scroll', () => { if (menu && !menu.classList.contains('settings')) closeMenu(); }, { passive: true });
@@ -3580,7 +3612,7 @@ async function start(role, issue, token, encodedKey) {
       }, () => { copy.textContent = '复制失败，再点一次试试'; });
     });
     menu.append(document.createElement('hr'));
-    menu.append(menuItem('更新记录', () => { closeMenu(); showChanges(CHANGES, `更新记录（当前 v${VERSION}）`); }));
+    menu.append(menuItem('更新记录', () => { closeMenu(); showChanges(CHANGES.filter(change => !change.quiet), `更新记录（当前 v${VERSION}）`); }));
     // Moving to a new phone: how to get in, and whether the stickers are safe yet.
     group('设备与备份');
     menu.append(copy);
@@ -3868,6 +3900,7 @@ async function start(role, issue, token, encodedKey) {
     locked = true;
     closeMenu();
     $('#viewer')?.remove();
+    $('#gift')?.close();
     // A clip left playing full screen would sit on top of the password.
     if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
     for (const video of document.querySelectorAll('#messages video')) if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
@@ -4069,7 +4102,8 @@ async function start(role, issue, token, encodedKey) {
     try { seen = Number(localStorage.getItem(SEEN_VERSION)) || VERSION - 1; } catch { return; }
     if (seen >= VERSION) return;
     try { localStorage.setItem(SEEN_VERSION, String(VERSION)); } catch {}
-    showChanges(CHANGES.filter(change => change.v > seen), '更新公告');
+    const news = CHANGES.filter(change => change.v > seen && !change.quiet);
+    if (news.length) showChanges(news, '更新公告');
   }
 
   function showChanges(list, title) {
