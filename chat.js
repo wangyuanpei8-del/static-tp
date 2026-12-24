@@ -2,8 +2,8 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=94';
-import { giftBubble, openGift } from './gift.js?v=94';
+} from './common.js?v=95';
+import { giftBubble, openGift } from './gift.js?v=95';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -94,6 +94,12 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 95, date: '12月25日', items: [
+    '消息到时间消失或被撤回时，会轻轻淡出，不再突然不见',
+    '修复：网络不好时，对方明明收到了，这边却显示「发送失败」',
+    'GitHub 限流时不再反复重发，等时间到了自动发出去',
+    '修复：看全屏画面时收到的新消息，有时会被提前算成已读',
+  ] },
   { v: 94, date: '12月24日', quiet: true, items: [] }, // nothing to announce: it would give a surprise away
   { v: 93, date: '12月24日', items: [
     '消息下面的小字更安静：平时只有时间、已读和小圆环，最后 1 小时才写出还剩多久。点一下消息能看完整的（图片点它下面那行小字）',
@@ -1441,12 +1447,18 @@ async function start(role, issue, token, encodedKey) {
 
   // Group comments into messages: a long message (image) is split over several comments sharing meta.g.
   async function rebuild() {
+    // One of mine still shown as sending or failed, but all of it is on the server: only the answer was lost. It's sent.
+    for (const p of [...pending.values()]) {
+      claimPosted(p);
+      if (p.chunks && p.chunks.every((_, index) => p.posted[index])) handOver(p);
+    }
     const groups = new Map();
     const pendingGroups = new Set([...pending.values()].map(p => p.g));
     for (const c of comments.values()) {
       if (!c.meta) continue;
       const groupKey = c.meta.g ? 'g' + c.meta.g : 'c' + c.id;
       if (c.meta.g && pendingGroups.has(c.meta.g)) continue;
+      if (discardedGroups.has(c.meta.g) && c.meta.f === role) { deleteComment(c.id).catch(() => {}); continue; } // deleted here before we knew it had arrived
       if (!groups.has(groupKey)) groups.set(groupKey, []);
       groups.get(groupKey).push(c);
     }
@@ -1490,7 +1502,9 @@ async function start(role, issue, token, encodedKey) {
       messages.set(groupKey, message);
 
     }
-    for (const groupKey of [...messages.keys()]) if (!seen.has(groupKey)) messages.delete(groupKey);
+    // Gone for real: one handed over while this was still decrypting is on the server, just not in the list above.
+    const present = new Set([...comments.values()].filter(c => c.meta).map(c => c.meta.g ? 'g' + c.meta.g : 'c' + c.id));
+    for (const groupKey of [...messages.keys()]) if (!seen.has(groupKey) && !present.has(groupKey)) messages.delete(groupKey);
     // Decrypted pictures leave memory with their message (recalled, expired).
     for (const cacheKey of payloadCache.keys()) if (!messages.has(cacheKey.slice(0, cacheKey.lastIndexOf(':')))) payloadCache.delete(cacheKey);
     for (const message of messages.values()) lastActivity = Math.max(lastActivity, message.sentAt || 0, message.readAt || 0);
@@ -1663,9 +1677,46 @@ async function start(role, issue, token, encodedKey) {
     deliver(p);
   }
 
+  // Pieces of it that are already on the server (seen by the polling): never uploaded again.
+  function claimPosted(p) {
+    for (const c of comments.values()) if (c.meta?.g === p.g && c.meta.f === role) p.posted[c.meta.i || 0] ||= c.raw;
+  }
+
+  // Everything is up: the real message takes over the view, so it doesn't re-animate.
+  function handOver(p) {
+    if (p.done) return;
+    p.done = true;
+    clearTimeout(p.slowTimer);
+    clearTimeout(p.retryTimer);
+    pending.delete(p.key);
+    dropOutbox(p.g);
+    noteStreak(true);
+    for (const raw of p.posted) if (raw && !comments.has(raw.id)) store(raw); // (the one we have may already carry a read time)
+    commentCount = comments.size;
+    issueEtag = null;
+    const realKey = 'g' + p.g;
+    const view = views.get(p.key);
+    if (view) { views.delete(p.key); views.set(realKey, view); view.sig = ''; }
+    messages.set(realKey, { key: realKey, payload: p.payload });
+  }
+
+  // GitHub asked for a pause while sending: nothing goes out until it's over, then it goes by itself.
+  // Kept apart from rateUntil: receiving often still works while posting is paused.
+  let sendAfter = 0;
+  const pauseLeft = () => Math.max(sendAfter, rateUntil) - Date.now();
+  const paused = () => Object.assign(new Error('rate limit'), { status: 403, retryAfter: pauseLeft() });
+  function holdBack(p, error) {
+    if (p.discarded || p.done) return;
+    sendAfter = Math.max(sendAfter, Date.now() + Math.min(error.retryAfter, 60 * MINUTE));
+    p.waiting = true;
+    clearTimeout(p.retryTimer);
+    p.retryTimer = setTimeout(() => deliver(p), pauseLeft() + 500);
+    render();
+  }
+
   async function deliver(p) {
     p.sending = []; // bytes out per piece, this attempt
-    if (p.state !== 'sending') { p.state = 'sending'; render(); } // a retry: show it's going again
+    if (p.state !== 'sending' || p.waiting) { p.state = 'sending'; p.waiting = false; render(); } // a retry: show it's going again
     try {
       if (!p.chunks) {
         const header = { text: p.payload.text };
@@ -1695,6 +1746,8 @@ async function start(role, issue, token, encodedKey) {
         for (; at < cipher.length; at += CHUNK_CHARS) p.chunks.push(cipher.slice(at, at + CHUNK_CHARS));
         saveOutbox(p); // until every piece is up: finished on the next open if the app is left first
       }
+      if (pauseLeft() > 0) throw paused();
+      claimPosted(p);
       const total = p.chunks.length;
       // An image's pieces all go up at once: done sooner, so leaving the app right after sending rarely cuts it short.
       // p.posted is indexed by piece.
@@ -1704,10 +1757,14 @@ async function start(role, issue, token, encodedKey) {
         const meta = total > 1 ? { f: role, k: 'j', g: p.g, i: index, n: total } : { f: role, k: 'j', g: p.g };
         if (index === 0 && p.thumb) meta.t = p.thumb;
         const post = async () => {
+          if (pauseLeft() > 0) throw paused();
           const startedAt = Date.now();
           // Big pieces report how much is out, so the bubble shows real progress.
           const watch = total > 1 && index > 0 ? sent => { (p.sending ||= [])[index] = sent; showShare(p); } : null;
-          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000, false, watch);
+          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000, false, watch).catch(error => {
+            if (error.retryAfter) sendAfter = Math.max(sendAfter, Date.now() + Math.min(error.retryAfter, 60 * MINUTE)); // the other pieces wait too
+            throw error;
+          });
           learnClock(data.created_at, startedAt);
           p.posted[index] = data;
           showShare(p);
@@ -1715,30 +1772,21 @@ async function start(role, issue, token, encodedKey) {
         // Big picture pieces share a few upload slots across all messages; text and the tiny thumbnail piece skip the line.
         await (p.payload.img && index > 0 ? inImageSlot(post) : post()); // the tiny first piece never waits
       };
-      const upload = async () => { for (let index; !p.discarded && (index = todo.shift()) !== undefined;) await upload1(index); };
+      const upload = async () => { for (let index; !p.discarded && !p.done && (index = todo.shift()) !== undefined;) await upload1(index); };
       if (p.thumb && todo[0] === 0) await upload1(todo.shift()); // thumbnail piece first, alone
       // One upload per piece, all at once (the picture slots pace them). Wait for every one to finish,
       // even after a failure: a retry while pieces are still in flight would upload them twice.
       const results = await Promise.allSettled(Array.from({ length: todo.length }, () => upload())); // (length read once: workers take from todo)
       if (p.discarded) { dropOutbox(p.g); p.posted.forEach(raw => raw && deleteComment(raw.id).catch(() => {})); return; } // deleted meanwhile
+      if (p.done) return; // the polling saw it arrive first
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
-      // Done: hand the view over to the real message so it doesn't re-animate.
-      clearTimeout(p.slowTimer);
-      pending.delete(p.key);
-      dropOutbox(p.g);
-      noteStreak(true);
-      for (const raw of p.posted) if (raw) store(raw);
-      commentCount = comments.size;
-      issueEtag = null;
-      const realKey = 'g' + p.g;
-      const view = views.get(p.key);
-      if (view) { views.delete(p.key); views.set(realKey, view); view.sig = ''; }
-      messages.set(realKey, { key: realKey, payload: p.payload });
+      handOver(p);
       await rebuild();
       render();
     } catch (error) {
-      if (p.discarded) return;
+      if (p.discarded || p.done) return;
+      if (error.retryAfter) return holdBack(p, error); // not a failure: it waits its turn
       p.tries++;
       if (p.tries < 3 && error.status !== 401 && error.status !== 422) {
         p.retryTimer = setTimeout(() => deliver(p), [2000, 5000, 10000][p.tries - 1]);
@@ -1769,12 +1817,15 @@ async function start(role, issue, token, encodedKey) {
     try { return await task(); } finally { imageUploads--; slotWaiters.shift()?.(); }
   }
 
+  const discardedGroups = new Set();
   function discard(p) {
+    discardedGroups.add(p.g);
     p.discarded = true; // pieces still uploading are removed when they finish
     clearTimeout(p.retryTimer);
     clearTimeout(p.slowTimer);
     pending.delete(p.key);
     dropOutbox(p.g);
+    claimPosted(p);
     p.posted.forEach(raw => deleteComment(raw.id).catch(() => {}));
     render();
   }
@@ -2784,7 +2835,7 @@ async function start(role, issue, token, encodedKey) {
   }
   const bubbleSignature = m => JSON.stringify([m.payload?.reply ? quoteText(m.payload.reply) : '', m.complete, m.stale, m.broken, Boolean(m.payload), Boolean(m.thumb), m.reactions, names, m.swapState || '']);
   const metaSignature = m => JSON.stringify([
-    m.pending ? m.state + m.tries + (m.slow ? 's' : '') + sentShare(m) : 'ok', m.readAt ? 1 : 0,
+    m.pending ? m.state + m.tries + (m.waiting ? 'w' : '') + (m.slow ? 's' : '') + sentShare(m) : 'ok', m.readAt ? 1 : 0,
     m.expiresAt && remaining(m.expiresAt), m.expiresAt && Math.round((m.expiresAt - now()) / (5 * MINUTE)),
   ]);
 
@@ -2829,6 +2880,52 @@ async function start(role, issue, token, encodedKey) {
     const keep = new Set(nodes);
     for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
     nodes.forEach((node, index) => { if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null); });
+  }
+
+  // A message that expires or is recalled while it's being looked at fades out and the list closes over it.
+  // Off screen, behind something, or many at once (just back in the app): they simply go.
+  const dissolving = new Set();
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  function dissolve(nodes) {
+    const keep = new Set(nodes);
+    const box = panel.getBoundingClientRect();
+    const going = [...list.children].filter(li => li.classList.contains('msg') && !keep.has(li) && !dissolving.has(li));
+    const seen = going.filter(li => { const r = li.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; });
+    if (seen.length && seen.length <= 3 && watching() && !calm.matches) seen.forEach(startDissolve);
+    if (!dissolving.size) return nodes;
+    // Those fading keep their place: right after what stood before them.
+    const placed = [];
+    const before = new Map();
+    let last = null;
+    for (const li of list.children) {
+      if (dissolving.has(li)) before.set(last, [...(before.get(last) || []), li]);
+      else if (keep.has(li)) last = li;
+    }
+    placed.push(...(before.get(null) || []));
+    for (const node of nodes) placed.push(node, ...(before.get(node) || []));
+    return placed;
+  }
+  const watching = () => focused() && !moodDue() && !moodsOpen && !fullScreenPicture() && !list.classList.contains('no-anim');
+  function startDissolve(li) {
+    dissolving.add(li);
+    li.classList.add('dissolving');
+    let over = false;
+    const end = () => {
+      if (over) return;
+      over = true;
+      clearTimeout(limit);
+      dissolving.delete(li);
+      li.remove();
+      if (!dissolving.size) render(); // the empty page, if that was the last one
+    };
+    const limit = setTimeout(end, 1500); // the page was put in the background halfway
+    const fade = li.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(.97)' }], { duration: 600, easing: 'ease-in', fill: 'forwards' });
+    fade.onfinish = () => {
+      li.style.overflow = 'hidden'; // closing up now: nothing in it may hold it open
+      const gap = parseFloat(getComputedStyle(list).rowGap) || 0;
+      const close = li.animate([{ height: li.offsetHeight + 'px', marginBottom: getComputedStyle(li).marginBottom }, { height: '0px', marginBottom: -gap + 'px' }], { duration: 240, easing: 'ease-out', fill: 'forwards' });
+      close.onfinish = end;
+    };
   }
 
   function updateView(view, m) {
@@ -3012,7 +3109,15 @@ async function start(role, issue, token, encodedKey) {
     };
     add(timeOf(m.sentAt));
     if (m.pending) {
-      if (m.state === 'failed') {
+      const drop = document.createElement('button');
+      drop.type = 'button';
+      drop.className = 'link danger';
+      drop.textContent = '删除';
+      drop.addEventListener('click', () => discard(m));
+      if (m.waiting) {
+        add('GitHub 限流中，稍后自动发出');
+        meta.append(drop);
+      } else if (m.state === 'failed') {
         add(m.late ? '未送达' : '发送失败', 'failed');
         const retry = document.createElement('button');
         retry.type = 'button';
@@ -3023,11 +3128,6 @@ async function start(role, issue, token, encodedKey) {
           m.tries = 0;
           deliver(m);
         });
-        const drop = document.createElement('button');
-        drop.type = 'button';
-        drop.className = 'link danger';
-        drop.textContent = '删除';
-        drop.addEventListener('click', () => discard(m));
         meta.append(retry, drop);
       } else {
         const share = sentShare(m);
@@ -3134,7 +3234,7 @@ async function start(role, issue, token, encodedKey) {
     const edge = stick ? 0 : panel.getBoundingClientRect().top;
     const anchor = stick ? null : [...list.children].find(li => staying.has(li) && li.getBoundingClientRect().bottom > edge);
     const anchorTop = anchor?.getBoundingClientRect().top;
-    placeChildren(list, nodes);
+    placeChildren(list, dissolve(nodes));
     const slid = anchor ? anchor.getBoundingClientRect().top - anchorTop : 0;
     if (Math.abs(slid) > 1) panel.scrollTop += slid;
     const keep = new Set(all.map(m => m.key));
@@ -3145,7 +3245,7 @@ async function start(role, issue, token, encodedKey) {
       }
     }
 
-    empty.hidden = all.length + moodLines.length > 0; // a mood line is something to show too
+    empty.hidden = all.length + moodLines.length + dissolving.size > 0; // a mood line is something to show too
     if (empty.hidden === false) showEmpty('这里暂时没有消息', '已读消息 3 小时后自动删除，未读消息 24 小时后自动删除。');
     // Only when something was added or grew: nothing new must never move the list under the reader's finger.
     if (stick && panel.scrollHeight !== heightBefore) scrollToBottom();
@@ -3193,7 +3293,7 @@ async function start(role, issue, token, encodedKey) {
 
   // A full-screen picture (viewer or the send preview) sits above the chat: it counts as something to hide.
   // A full-screen picture, the send preview, or a video playing full screen (browser or iPhone player) covers the chat.
-  const fullScreenPicture = () => Boolean(document.getElementById('viewer') || document.getElementById('preview') || document.fullscreenElement || document.webkitFullscreenElement
+  const fullScreenPicture = () => Boolean(document.getElementById('viewer') || document.getElementById('preview') || document.getElementById('gift') || document.fullscreenElement || document.webkitFullscreenElement
     || [...document.querySelectorAll('#messages video')].some(v => v.webkitDisplayingFullscreen));
   function updateVeil() {
     veil.hidden = focused() || !(messages.size + pending.size || fullScreenPicture());
@@ -4029,7 +4129,7 @@ async function start(role, issue, token, encodedKey) {
   });
   draft.addEventListener('input', resize);
   draft.addEventListener('input', () => { clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
-  busy = () => [...pending.values()].some(p => p.state === 'sending');
+  busy = () => [...pending.values()].some(p => p.state === 'sending' && !p.waiting);
   try { // a message being typed when the page switched to a new version, or when Tide was closed
     const kept = sessionStorage.getItem(DRAFT_KEY) || localStorage.getItem(draftKey);
     sessionStorage.removeItem(DRAFT_KEY);
