@@ -516,3 +516,7 @@ body.moods-open #jump { display: none; }
 .bubble.locked .unlock { padding-inline: .3rem; }
 .bubble.has-image > img, .bubble.video .clip, .bubble.thumb, .bubble.locked { border-radius: .85rem; box-shadow: 0 0 0 2px var(--photo-edge), var(--photo-line, 0 0 #0000); }
 .bubble.thumb > img, .bubble.locked > img { box-shadow: none; }
+
+/* ---------- v95 ---------- */
+/* Fading out (expired or recalled): no more taps. */
+.msg.dissolving { pointer-events: none; }
