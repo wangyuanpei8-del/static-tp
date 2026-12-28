@@ -2,8 +2,8 @@ import {
   LINK_PATTERN, DEFAULT_TITLE, decodeName, HOUR, READ_TTL, UNREAD_TTL, CHUNK_CHARS, CONFIG_MARK,
   repoFromLocation, makeApi, importKey, toBase64, fromBase64, encryptBytes, decryptBytes, encryptJson, decryptJson,
   packPayload, unpackPayload, formatBody, parseBody, expiresAt, cacheGet, cacheSet, cacheDelete,
-} from './common.js?v=96';
-import { giftBubble, openGift } from './gift.js?v=96';
+} from './common.js?v=97';
+import { giftBubble, openGift } from './gift.js?v=97';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
@@ -95,6 +95,10 @@ const RECENT_AVATARS = 'notes-avatars-recent'; // my last two uploaded avatars, 
 const SEEN_VERSION = 'notes-version';
 // Update notes, newest first. Shown once after an update, and kept under ⋯ → 更新记录.
 const CHANGES = [
+  { v: 97, date: '12月28日', items: [
+    '发完消息马上切走再回来，消息会立刻接着发，不再卡在“发送中”半分钟',
+    '对方的图片没发完时，不再反复下载，网络慢时更省流量、新消息不被拖慢',
+  ] },
   { v: 96, date: '12月25日', items: [
     '切回 Tide 时马上收到新消息，不再偶尔卡上几秒',
     '图片和视频不会被反复下载，网络慢时收发更快、更省流量',
@@ -439,7 +443,7 @@ async function start(role, issue, token, encodedKey) {
   const newLine = document.createElement('li');
   newLine.className = 'new-line';
   newLine.textContent = '以下是新消息';
-  const noteLeft = () => { try { localStorage.setItem(leftKey, String(Math.round(now()))); } catch {} };
+  const noteLeft = () => { if (leaving) return; try { localStorage.setItem(leftKey, String(Math.round(now()))); } catch {} };
   let pinned = true; // user is at (or near) the bottom
   const scrollToBottom = () => { panel.scrollTop = panel.scrollHeight; pinned = true; jump.hidden = true; };
   let readTimer = 0;
@@ -1435,6 +1439,17 @@ async function start(role, issue, token, encodedKey) {
     const missing = [...messages.values()].filter(m => !m.complete && !m.stale && now() - (m.lastPieceAt || m.sentAt) > 15000);
     if (!missing.length || now() - lastHeal < 15000) return false;
     lastHeal = now();
+    // First the id list (a few KB): usually the missing piece simply isn't up yet (the sender left the app
+    // halfway), and downloading everything from that picture on every 15 s would fill a slow link for nothing.
+    if (Date.now() > idsFailedUntil) {
+      try {
+        const server = await commentIds(issue, 15000);
+        return await fetchThese([...server].filter(([id, updated]) => !gone.has(id) && !(comments.get(id)?.raw.updated_at >= updated)).map(([id]) => id), 30000);
+      } catch (error) {
+        if (!error.status && !['graphql', 'too many'].includes(error.message)) throw error;
+        if (error.message !== 'too many') idsFailedUntil = Date.now() + 10 * MINUTE;
+      }
+    }
     const since = new Date(Math.min(...missing.map(m => m.sentAt)) - 10000).toISOString().replace(/\.\d+Z$/, 'Z');
     let changed = false;
     for (let page = 1; ; page++) {
@@ -1692,14 +1707,17 @@ async function start(role, issue, token, encodedKey) {
       if (!head?.meta || head.meta.r || busyIds.has(head.id) || rateUntil > Date.now()) { message.marking = false; continue; } // looked at again next round
       busyIds.add(head.id); // one write at a time per message, or the later one wipes the earlier
       const startedAt = Date.now();
+      const going = { control: new AbortController(), at: startedAt };
+      underWay.add(going);
       try {
-        const { data } = await api('PATCH', `${base}/comments/${head.id}`, { body: bodyFor(head, { ...head.meta, r: stamp }) });
+        const { data } = await api('PATCH', `${base}/comments/${head.id}`, { body: bodyFor(head, { ...head.meta, r: stamp }) }, {}, 15000, false, null, going.control.signal);
         learnClock(data.updated_at, startedAt);
         store(data);
         message.readAt = stamp;
         message.expiresAt = stamp + READ_TTL;
         renderSoon();
       } catch {} finally {
+        underWay.delete(going);
         message.marking = false;
         busyIds.delete(head.id);
       }
@@ -1840,6 +1858,7 @@ async function start(role, issue, token, encodedKey) {
 
   async function deliver(p) {
     p.sending = []; // bytes out per piece, this attempt
+    p.revive = false;
     if (p.state !== 'sending' || p.waiting) { p.state = 'sending'; p.waiting = false; render(); } // a retry: show it's going again
     try {
       if (!p.chunks) {
@@ -1883,12 +1902,14 @@ async function start(role, issue, token, encodedKey) {
         const post = async () => {
           if (pauseLeft() > 0) throw paused();
           const startedAt = Date.now();
+          const going = { control: new AbortController(), at: startedAt, p };
+          underWay.add(going);
           // Big pieces report how much is out, so the bubble shows real progress.
           const watch = total > 1 && index > 0 ? sent => { (p.sending ||= [])[index] = sent; showShare(p); } : null;
-          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000, false, watch).catch(error => {
+          const { data } = await api('POST', `${base}/${issue}/comments`, { body: formatBody(meta, p.chunks[index]) }, {}, total > 1 ? 90000 : 30000, false, watch, going.control.signal).catch(error => {
             if (error.retryAfter) sendAfter = Math.max(sendAfter, Date.now() + Math.min(error.retryAfter, 60 * MINUTE)); // the other pieces wait too
             throw error;
-          });
+          }).finally(() => underWay.delete(going));
           learnClock(data.created_at, startedAt);
           p.posted[index] = data;
           store(data); // so the polling doesn't download what just went up from here
@@ -1911,6 +1932,7 @@ async function start(role, issue, token, encodedKey) {
       render();
     } catch (error) {
       if (p.discarded || p.done) return;
+      if (p.revive) { p.revive = false; return deliver(p); } // dropped on coming back: again right away, no try used up
       if (error.retryAfter) return holdBack(p, error); // not a failure: it waits its turn
       p.tries++;
       if (p.tries < 3 && error.status !== 401 && error.status !== 422) {
@@ -1920,6 +1942,18 @@ async function start(role, issue, token, encodedKey) {
         p.refused = error.status === 401 || error.status === 422;
         render();
       }
+    }
+  }
+
+  // Sends and read marks that were going out when the app was left. iPhone froze them, and on coming back they're
+  // most likely dead: waiting for them to time out held a message on 发送中 for up to half a minute. Dropped and
+  // sent again at once; a piece that did get through meanwhile is recognised by its id and kept only once.
+  const underWay = new Set(); // { control, at, p }
+  function reviveSends(leftAt) {
+    for (const going of underWay) {
+      if (going.at >= leftAt) continue;
+      if (going.p) going.p.revive = true;
+      going.control.abort();
     }
   }
 
@@ -4293,6 +4327,7 @@ async function start(role, issue, token, encodedKey) {
       const oldBeat = beating;
       beat(hiddenSince && Date.now() - hiddenSince >= NEW_OPEN_AFTER);
       if (oldBeat) beatControl.abort(); // the same: the one just asked for goes out right after
+      if (hiddenSince) reviveSends(hiddenSince);
       refreshPush();
       resendFailed();
       if (hiddenSince) { newAfter = Number(localStorage.getItem(leftKey)) || newAfter; returnedAt = Date.now(); render(); }

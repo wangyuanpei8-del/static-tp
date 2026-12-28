@@ -54,7 +54,7 @@ export function makeApi(token) {
   // onSent(bytes): with it, the request goes through XMLHttpRequest, the only way a page can see how much of
   // a big upload is out (used for picture and clip pieces, to show real progress).
   return async function api(method, path, body, headers = {}, timeout = 15000, keepalive = false, onSent = null, signal = null) {
-    if (onSent) return sendWatched(method, path, body, headers, timeout, onSent);
+    if (onSent) return sendWatched(method, path, body, headers, timeout, onSent, signal);
     const controller = new AbortController();
     const drop = () => controller.abort();
     if (signal?.aborted) drop();
@@ -109,9 +109,11 @@ export function makeApi(token) {
     }
   };
 
-  function sendWatched(method, path, body, headers, timeout, onSent) {
+  function sendWatched(method, path, body, headers, timeout, onSent, signal) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
+      if (signal?.aborted) { const error = new Error('dropped'); error.name = 'AbortError'; return reject(error); }
+      signal?.addEventListener('abort', () => xhr.abort(), { once: true });
       xhr.open(method, API + path);
       const all = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json', ...headers };
       for (const [name, value] of Object.entries(all)) xhr.setRequestHeader(name, value);
